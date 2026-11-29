@@ -77,7 +77,8 @@ HELP_TEXT = """📖 위켄봇 사용법
 • 투표 — 진행중인 투표
 • 참석 (번호) / 불참 (번호)
 • 멤버 / 미응답
-• 용병 [이름1] (이름2) …
+• 용병 [이름1] (포지션) (이름2) (포지션) …
+   예) 용병 홍길동 ST/CB 김철수
 ⏰ 마감: 다음 주 수요일 23:00
 
 🛠 투표 관리
@@ -93,9 +94,11 @@ HELP_TEXT = """📖 위켄봇 사용법
 
 ⚽ 팀
 • 스쿼드 / 팀짜기 / 팀다시짜기
-• 팀조회 — 짜인 팀을 글자로
+• 팀조회 — 짜인 팀과 팀 점수
+• 색변경 — 블랙팀 ↔ 화이트팀
 • 팀짜기 매칭 — 6명↑ / 팀짜기 자체 — 10명↑
-• 같은팀·다른팀 [이름1] [이름2] — 마감 후 고정 (새 투표 때 초기화)
+• 같은팀 [이름1] [이름2] (이름3) … / 다른팀 [이름1] [이름2]
+   마감 후 고정 (새 투표 때 초기화)
 • 같은팀·다른팀 — 이름 없이 = 지금 고정 조회
 • 팀삭제 ([이름1] [이름2]) — 생략 = 고정 전체 삭제
 
@@ -653,6 +656,54 @@ def delete_poll(room: str, no: int | None = None) -> str:
         del polls[room]
     _save(POLLS_FILE, polls)
     return title
+
+
+MERC_USAGE = ("사용법: 용병 [이름1] (포지션) [이름2] (포지션) …\n"
+              "예) 용병 홍길동 ST/CB 김철수\n"
+              "포지션은 1순위/2순위 두 개예요. (ST, CM, RB, LB, CB)")
+
+
+def parse_mercenary_tokens(tokens: list[str]) -> tuple[list[str], dict]:
+    """['홍길동', 'ST/CB', '김철수'] → (['홍길동', '김철수'], {'홍길동': ['ST', 'CB']}).
+    포지션은 바로 앞 이름에 붙는다 (ST/CB, STCB, ST CB 모두 가능)."""
+    def letters_if_position(tok: str) -> str | None:
+        if not re.fullmatch(r"[A-Za-z/·]+", tok):
+            return None
+        letters = re.sub(r"[^A-Za-z]", "", tok).upper()
+        codes = [letters[i:i + 2] for i in range(0, len(letters), 2)]
+        looks = "/" in tok or "·" in tok or (codes and all(c in POSITION_CODES for c in codes))
+        return letters if looks else None
+
+    names, raw = [], {}
+    for tok in tokens:
+        letters = letters_if_position(tok)
+        if letters is None:
+            if tok not in names:
+                names.append(tok)
+            last = tok
+        elif not names:
+            raise PollError(MERC_USAGE)
+        else:
+            raw[last] = raw.get(last, "") + letters
+    positions = {}
+    for n, letters in raw.items():
+        first, second = letters[:2], letters[2:]
+        if first not in POSITION_CODES or second not in POSITION_CODES:
+            raise PollError(f"{n} 님의 포지션을 확인해 주세요.\n{MERC_USAGE}")
+        positions[n] = [first, second]
+    return names, positions
+
+
+def set_merc_positions(room: str, poll_id: str, positions: dict) -> tuple[dict, dict]:
+    """이 투표에서만 쓰는 용병 포지션을 저장한다 (정식 명단에는 넣지 않는다). (투표, 실제로 바뀐 포지션)."""
+    polls = load_polls()
+    poll = next(p for p in polls[room] if p.get("id") == poll_id)
+    saved = poll.get("merc_pos") or {}
+    changed = {n: v for n, v in positions.items() if saved.get(n) != v}
+    if changed:
+        poll["merc_pos"] = {**saved, **changed}
+        _save(POLLS_FILE, polls)
+    return poll, changed
 
 
 def add_mercenaries(room: str, date_str: str | None, names: list[str],
@@ -1392,8 +1443,10 @@ def make_squad(room: str) -> str:
     return "\n\n".join(parts)
 
 
-def build_squad_html(members: list[str], game_mode: str = "auto", seven: bool = False) -> None:
-    """weekenders-futsal 레포의 export_html.generate_html 로 index.html 생성."""
+def build_squad_html(members: list[str], game_mode: str = "auto", seven: bool = False,
+                     positions: dict | None = None) -> None:
+    """weekenders-futsal 레포의 export_html.generate_html 로 index.html 생성.
+    positions: 이번 투표에만 쓰는 용병 포지션 {이름: [1순위, 2순위]} (파일에는 저장하지 않는다)."""
     import importlib.util
 
     export_path = SQUAD_REPO / "export_html.py"
@@ -1407,6 +1460,10 @@ def build_squad_html(members: list[str], game_mode: str = "auto", seven: bool = 
         sys.modules.pop(_m, None)
     sys.path.insert(0, str(SQUAD_REPO))  # team_maker 등 import 가능하게
     spec.loader.exec_module(mod)
+    if positions:  # team_maker 와 같은 dict 를 고쳐야 반영된다. 등록된 선수의 포지션은 덮어쓰지 않는다
+        table = sys.modules["positions"].PLAYER_POSITIONS
+        for n, pos in positions.items():
+            table.setdefault(n, tuple(pos))
     # save_members=True: 투표 인원(보정된 이름)을 weekenders-futsal 의 members.py 에도 저장
     mod.SEVEN_V_SEVEN = seven  # 조남: 14명 자체를 7:7(벤치 0)로 짠다
     # 팀 배정은 난수로 섞으므로, 인원·모드·7:7 여부로 시드를 고정해 같은 조건이면 팀이 바뀌지 않게 한다
@@ -1425,13 +1482,13 @@ def push_squad(commit_msg: str) -> bool:
                               capture_output=True, text=True, timeout=60)
 
     run("add", "members.py")  # index.html 은 푸시하지 않는다 (웹 폴더로만 복사). 인원 저장(members.py)만 커밋
-    if not run("status", "--porcelain").stdout.strip():
-        return True  # 변경 없음
-    r = run("commit", "-m", commit_msg)
-    if r.returncode != 0:
-        print("squad commit 실패:", r.stderr)
-        return False
-    r = run("push", "origin", "HEAD")
+    # 커밋할 것(members.py)이 있는지만 본다. 새로 만든 index.html 은 늘 바뀌어 있지만 커밋 대상이 아니다
+    if run("diff", "--cached", "--quiet").returncode != 0:
+        r = run("commit", "-m", commit_msg)
+        if r.returncode != 0:
+            print("squad commit 실패:", r.stderr or r.stdout)
+            return False
+    r = run("push", "origin", "HEAD")  # 바뀐 게 없어도 지난번에 못 올린 커밋이 있으면 같이 올라간다
     if r.returncode != 0:
         print("squad push 실패:", r.stderr)
         return False
@@ -1580,18 +1637,36 @@ class _ShortHanded(Exception):
     """참석 인원이 모자라 팀을 짜지 않을 때 (실패 아님, 안내만)."""
 
 
-def _remember_squad_build(title: str) -> None:
-    """방금 팀을 짠 투표 제목을 기록한다 (팀조회에서 어느 경기 팀인지 보여줄 때 씀). SQUAD_LOCK 안에서 호출."""
-    _save(SQUAD_STATE_FILE, {"title": title, "at": now_kst().isoformat()})
+def _build_and_publish_locked(title: str, members: list[str], game_mode: str, seven: bool,
+                              poll_id: str | None, positions: dict | None,
+                              commit_msg: str | None = None) -> tuple[bool, bool]:
+    """팀을 짜서 push 하고 페이지에 올린다. (push 성공, 페이지 성공). SQUAD_LOCK 안에서 호출.
+    페이지가 실제로 바뀐 뒤에만 어느 투표의 팀인지 기록한다."""
+    build_squad_html(members, game_mode, seven, positions)
+    st = _load(SQUAD_STATE_FILE)
+    swapped = bool(st.get("swapped")) and poll_id is not None and st.get("poll_id") == poll_id
+    if swapped:  # 같은 투표의 팀을 다시 짜도 '색변경' 은 유지한다
+        path = SQUAD_REPO / "index.html"
+        try:
+            new = swap_team_colors(path.read_text(encoding="utf-8"))
+            if new:
+                path.write_text(new, encoding="utf-8")
+        except ValueError as e:
+            print("색변경 유지 실패:", repr(e))
+            swapped = False
+    pushed = push_squad(commit_msg or f"팀 구성 업데이트: {title}")  # GitHub 에 커밋·푸시
+    ok = publish_squad()  # VM 웹 페이지 갱신
+    if ok:
+        _save(SQUAD_STATE_FILE, {"title": title, "poll_id": poll_id, "swapped": swapped,
+                                 "at": now_kst().isoformat()})
+    return pushed, ok
 
 
-def _latest_closed_poll(now: datetime | None = None) -> dict | None:
-    closed = [p for lst in load_polls().values() for p in (lst or []) if is_closed(p, now)]
-    return max(closed, key=lambda p: p.get("created") or "", default=None)
+
 
 
 def _squad_job(title: str, members: list[str], game_mode: str, seven: bool = False, reset_members: bool = False,
-               notify: str | None = None) -> None:
+               notify: str | None = None, poll_id: str | None = None, positions: dict | None = None) -> None:
     fail = None
     with SQUAD_LOCK:
         try:
@@ -1605,10 +1680,7 @@ def _squad_job(title: str, members: list[str], game_mode: str, seven: bool = Fal
             if len(members) < MIN_TEAM_PLAYERS:  # 인원이 모자라면 팀을 짜지 않고 안내만
                 print(f"팀짜기 {title}: 참석자 {len(members)}명이라 건너뜀")
                 raise _ShortHanded()
-            build_squad_html(members, game_mode, seven)
-            _remember_squad_build(title)
-            pushed = push_squad(f"팀 구성 업데이트: {title}")  # GitHub 에 커밋·푸시
-            ok = publish_squad()  # VM 웹 페이지 갱신
+            pushed, ok = _build_and_publish_locked(title, members, game_mode, seven, poll_id, positions)
             print(f"팀짜기 {title}: {'완료' if ok else '실패'}" + ("" if pushed else " (GitHub push 실패)"))
             if not ok:
                 fail = "스쿼드 페이지를 갱신하지 못했어요"
@@ -1638,7 +1710,8 @@ def start_squad(poll: dict, game_mode: str = "auto", reset_members: bool = False
     members = list(poll["attend"].values())
     seven = poll.get("place") == "조남"  # 조남 장소면 7:7
     threading.Thread(target=_squad_job, args=(poll["title"], members, game_mode, seven, reset_members,
-                                              _notify_target(poll)), daemon=True).start()
+                                              _notify_target(poll), poll.get("id"), poll.get("merc_pos")),
+                     daemon=True).start()
 
 
 def mark_squad_started(poll_id: str, now: datetime) -> dict | None:
@@ -1698,40 +1771,168 @@ def fix_open_deadlines(now: datetime) -> int:
     return fixed
 
 
-def read_squad_teams() -> str:
-    """스쿼드 저장소의 index.html 에 들어 있는 팀 결과(DATA/SMALL/EXT)를 카톡용 글자로 정리한다."""
-    import re
-    path = SQUAD_REPO / "index.html"
-    src = path.read_text(encoding="utf-8")
+def _html_const(src: str, name: str):
+    """스쿼드 페이지에 들어 있는 'const 이름 = JSON;' 값을 읽는다 (없으면 None)."""
+    m = re.search(r"const " + name + r" = (.*?);\n", src)
+    return json.loads(m.group(1)) if m else None
 
-    def const(name):
-        m = re.search(r"const " + name + r" = (.*?);\n", src)
-        return json.loads(m.group(1)) if m else None
 
-    updated = datetime.fromtimestamp(path.stat().st_mtime, KST)
-    # 어느 투표의 팀인지: 팀을 짤 때 기록한 제목 → 없으면(예전 결과) 가장 최근 마감된 투표
-    title = _load(SQUAD_STATE_FILE).get("title")
-    if not title:
-        last = _latest_closed_poll()
-        title = last["title"] if last else None
-    head = f"⚽ {title} 팀" if title else "⚽ 팀"
-    foot = f"\n\n🕒 {updated:%m/%d %H:%M} 기준 · 자세히: {SQUAD_URL}"
-    cur = latest_poll_any_room()
-    if cur and not is_closed(cur) and cur["title"] != title:
-        foot = f"\nℹ️ '{cur['title']}' 투표는 진행중이라 마감 후에 팀을 짜요." + foot
+def _replace_html_const(src: str, name: str, value) -> str:
+    text = json.dumps(value, ensure_ascii=False).replace("</", "<\\/")  # <script> 안에서 안전하게
+    return re.sub(r"const " + name + r" = .*?;\n", lambda _: f"const {name} = {text};\n", src, count=1)
 
-    def team_lines(a, b):
-        return [f"⚫ 블랙 {len(a)}명: {', '.join(a)}", f"⚪ 화이트 {len(b)}명: {', '.join(b)}"]
 
-    data, small, ext = const("DATA"), const("SMALL"), const("EXT")
-    if data:
-        main = data[0]
-        return "\n".join([head] + team_lines(main["team_a"], main["team_b"])) + foot
+def _swap_svg_color(svg: str) -> str:
+    """경기장 그림에서 선수 원과 글자의 색만 검정 ↔ 흰색으로 바꾼다 (잔디·라인은 그대로)."""
+    if not svg:
+        return svg
+    circle = {'fill="#1e1e1e" stroke="#555"': 'fill="#f5f5f5" stroke="#bbb"',
+              'fill="#f5f5f5" stroke="#bbb"': 'fill="#1e1e1e" stroke="#555"'}
+    letter = {"#ffffff": "#111111", "#111111": "#ffffff"}
+    svg, n1 = re.subn(r'(<circle r="30" )(fill="#\w+" stroke="#\w+")',
+                      lambda m: m.group(1) + circle.get(m.group(2), m.group(2)), svg)
+    svg, n2 = re.subn(r'(text-anchor="middle" fill=")(#\w+)"',
+                      lambda m: m.group(1) + letter.get(m.group(2), m.group(2)) + '"', svg)
+    if not n1 or not n2:
+        raise ValueError("스쿼드 페이지의 그림 형식이 달라요")
+    return svg
+
+
+def swap_team_colors(src: str) -> str | None:
+    """스쿼드 페이지에서 블랙팀과 화이트팀을 맞바꾼다 (선수 구성·경기 순서·벤치는 그대로).
+    외부 매칭처럼 두 팀이 없으면 None, 페이지 형식이 다르면 ValueError."""
+    data, small = _html_const(src, "DATA"), _html_const(src, "SMALL")
+    if not data and not small:
+        return None
+
+    def flip(d: dict, a: str, b: str) -> None:
+        if (a in d) != (b in d):
+            raise ValueError(f"스쿼드 페이지 형식이 달라요 ({a}/{b})")
+        if a in d:
+            d[a], d[b] = d[b], d[a]
+
+    label = {"블랙": "화이트", "화이트": "블랙"}
     if small:
-        return "\n".join([head + " (소수 자체전)"] + team_lines(small["team_a"], small["team_b"])) + foot
-    if ext:
-        return f"{head}\n외부 매칭이라 블랙·화이트 구분이 없어요. 경기별 명단은 스쿼드 페이지에서 확인해 주세요." + foot
-    return "아직 짜인 팀이 없어요. 투표가 마감되면 팀을 짜요."
+        flip(small, "team_a", "team_b")
+        flip(small, "score_a", "score_b")
+        return _replace_html_const(src, "SMALL", small)
+    for sec in data:  # 메인팀·스페어팀 모두
+        flip(sec, "team_a", "team_b")
+        for g in sec["games"]:
+            flip(g, "bench_a", "bench_b")
+            flip(g, "bench_a_list", "bench_b_list")
+            g["player_team"] = {k: label.get(v, v) for k, v in g.get("player_team", {}).items()}
+            for c in g["cases"]:
+                c["black"], c["white"] = _swap_svg_color(c["white"]), _swap_svg_color(c["black"])
+    return _replace_html_const(src, "DATA", data)
+
+
+def _page_players(src: str) -> list[str]:
+    data, small, ext = (_html_const(src, k) for k in ("DATA", "SMALL", "EXT"))
+    if data or small:
+        t = data[0] if data else small
+        return t["team_a"] + t["team_b"]
+    return list((ext or {}).get("players") or [])
+
+
+def _same_players(players: list[str], poll: dict) -> bool:
+    """페이지의 선수와 투표 참석자가 같은지 (페이지는 '민규'를 '김민규'로 보정해서 보여 준다)."""
+    att = list(poll["attend"].values())
+    return len(att) == len(players) and all(any(p == a or p.endswith(a) for a in att) for p in players)
+
+
+def _built_poll(state: dict, players: list[str]) -> dict | None:
+    """지금 올라간 팀이 어느 투표 것인지 찾는다: 기록한 id → 기록한 제목(예전 기록) → 선수가 같은 투표."""
+    polls = [p for lst in load_polls().values() for p in lst or []]
+    if state.get("poll_id"):
+        hits = [p for p in polls if p.get("id") == state["poll_id"]]
+    elif state.get("title"):
+        hits = [p for p in polls if p["title"] == state["title"]]
+    else:
+        hits = [p for p in polls if _same_players(players, p)]
+    return max(hits, key=lambda p: p.get("created") or "", default=None)
+
+
+def read_squad_teams() -> str:
+    """지금 스쿼드 페이지에 올라가 있는 팀과 팀 점수를 카톡용 글자로 정리한다.
+    저장소의 index.html 은 페이지에 올린 뒤 예전 내용으로 되돌려지므로, 실제로 올라간 파일을 읽는다."""
+    path = SQUAD_PUBLISH_DIR / "index.html"
+    if not path.exists():
+        return "아직 짜인 팀이 없어요. 투표가 마감되면 팀을 짜요."
+    src = path.read_text(encoding="utf-8")
+    data, small, ext = (_html_const(src, k) for k in ("DATA", "SMALL", "EXT"))
+    if not (data or small or ext):
+        return "아직 짜인 팀이 없어요. 투표가 마감되면 팀을 짜요."
+    players = _page_players(src)
+    state = _load(SQUAD_STATE_FILE)
+    built = _built_poll(state, players)
+    title = built["title"] if built else state.get("title")
+    try:
+        score = _load_squad_module("grades.py").player_score
+    except Exception as e:  # 점수를 못 읽어도 팀은 보여 준다
+        print("팀 점수 읽기 실패:", repr(e))
+        score = None
+
+    def line(label: str, team: list[str]) -> str:
+        pts = ""
+        if score and team:
+            total = sum(score(n) for n in team)
+            pts = f" · 총 {total}점 (평균 {total / len(team):.1f})"
+        return f"{label} {len(team)}명{pts}\n{', '.join(team)}"
+
+    out = [f"⚽ {title} 팀" if title else "⚽ 지금 올라간 팀"]
+    if data or small:
+        t = data[0] if data else small
+        a, b = t["team_a"], t["team_b"]
+        if small:
+            out[0] += " (소수 자체전)"
+        out += [line("⚫ 블랙", a), line("⚪ 화이트", b)]
+        if score and a and b:
+            ta, tb = sum(map(score, a)), sum(map(score, b))
+            if len(a) == len(b):
+                out.append(f"⚖️ 총점 차이 {abs(ta - tb)}점")
+            else:  # 인원이 다르면 총점이 아니라 평균으로 비교한다
+                out.append(f"⚖️ 평균 차이 {abs(ta / len(a) - tb / len(b)):.1f}점 (인원이 달라서 평균으로 비교)")
+    else:
+        out += ["외부 매칭이라 한 팀이에요.", line("👥 참석", players)]
+
+    cur = latest_poll_any_room()  # 올라간 팀이 최신 투표와 다르면 알려 준다
+    if cur and (built is None or built.get("id") != cur.get("id")):
+        if not is_closed(cur):
+            out.append(f"ℹ️ '{cur['title']}' 투표는 진행중이라 마감 후에 팀을 짜요.")
+        else:
+            out.append(f"⚠️ 최신 투표 '{cur['title']}'(참석 {len(cur['attend'])}명)의 팀은 아직 없어요. 위는 이전에 짠 팀이에요.")
+    elif cur and not _same_players(players, cur):
+        out.append(f"⚠️ 팀을 짠 뒤 참석자가 바뀌었어요. (지금 {len(cur['attend'])}명) 팀을 다시 짜는 중이면 잠시 후 다시 확인해 주세요.")
+    updated = datetime.fromtimestamp(path.stat().st_mtime, KST)
+    out.append(f"\n🕒 {updated:%m/%d %H:%M} 기준 · 자세히: {SQUAD_URL}")
+    return "\n".join(out)
+
+
+def swap_uniforms() -> tuple[str, dict | None]:
+    """올라간 페이지의 블랙팀 ↔ 화이트팀 색을 바꾼다. (안내 문구, 바뀐 투표)를 돌려준다."""
+    if not SQUAD_LOCK.acquire(timeout=2):  # 팀을 짜는 중이면 봇 전체가 멈추지 않게 바로 안내한다
+        return "⏳ 지금 팀을 짜는 중이에요. 잠시 후 다시 입력해 주세요.", None
+    try:
+        path = SQUAD_PUBLISH_DIR / "index.html"
+        if not path.exists():
+            return "아직 짜인 팀이 없어요.", None
+        src = path.read_text(encoding="utf-8")
+        new = swap_team_colors(src)
+        if new is None:
+            return "지금은 블랙팀·화이트팀이 없어요. (외부 매칭이거나 아직 팀이 없어요)", None
+        state = _load(SQUAD_STATE_FILE)
+        built = _built_poll(state, _page_players(src))
+        tmp = path.with_name("index.html.tmp")
+        tmp.write_text(new, encoding="utf-8")
+        tmp.replace(path)
+        if built:
+            state.update(title=built["title"], poll_id=built.get("id"))
+        state["swapped"] = not state.get("swapped")
+        _save(SQUAD_STATE_FILE, state)
+    finally:
+        SQUAD_LOCK.release()
+    return "🔄 블랙팀 ↔ 화이트팀 색을 바꿨어요.\n\n" + read_squad_teams(), built
 
 
 def read_fixed_pairs() -> tuple[list[tuple], list[tuple]]:
@@ -1745,27 +1946,48 @@ def read_fixed_pairs() -> tuple[list[tuple], list[tuple]]:
     return out[0], out[1]
 
 
-def update_fixed_pair_locked(kind: str, a: str, b: str) -> bool:
-    """members.py 의 FIXED_SAME_TEAM / FIXED_DIFF_TEAM 에서 이 쌍을 빼고, kind 에 맞는 쪽에 넣는다.
-    SQUAD_LOCK 을 잡은 상태에서 호출. 같은 쌍이 반대쪽에 있으면 자동으로 옮겨진다."""
-    import importlib.util, re
-    path = SQUAD_REPO / "members.py"
-    spec = importlib.util.spec_from_file_location("members_edit", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    same = [tuple(x) for x in getattr(mod, "FIXED_SAME_TEAM", [])]
-    diff = [tuple(x) for x in getattr(mod, "FIXED_DIFF_TEAM", [])]
-    if kind == "all":  # 전체 초기화
-        same, diff = [], []
-    same = [p for p in same if set(p) != {a, b}]
-    diff = [p for p in diff if set(p) != {a, b}]
+def change_fixed(same: list[tuple], diff: list[tuple], kind: str, names: list[str]) -> tuple[list, list]:
+    """고정 목록에 변경을 적용한 새 (같은팀, 다른팀) 목록을 돌려준다.
+    same=묶음 추가(안에 들어가는 기존 묶음·다른팀 쌍은 정리), diff=쌍 추가,
+    none=이 이름들이 모두 들어 있는 고정 삭제, all=전체 삭제."""
+    s = set(names)
+    if kind == "all":
+        return [], []
+    if kind == "none":
+        return [g for g in same if not s <= set(g)], [g for g in diff if not s <= set(g)]
     if kind == "same":
-        same.append((a, b))
-    elif kind == "diff":
-        diff.append((a, b))
+        return ([g for g in same if not set(g) <= s] + [tuple(names)],
+                [g for g in diff if not set(g) <= s])
+    return [g for g in same if set(g) != s], [g for g in diff if set(g) != s] + [tuple(names)]
+
+
+def fixed_conflict(same: list[tuple], diff: list[tuple], members: list[str]) -> str | None:
+    """이번 참석자 기준으로 고정 조건이 서로 맞지 않으면 이유를 돌려준다 (문제없으면 None)."""
+    present = set(members)
+    group = {n: {n} for n in present}
+    for g in same:  # 같은팀 A·B, B·C 는 A·B·C 한 묶음이 된다
+        here = [n for n in g if n in present]
+        merged = set().union(*(group[n] for n in here)) if here else set()
+        for n in merged:
+            group[n] = merged
+    for a, b in diff:
+        if a in present and b in present and b in group[a]:
+            return f"{a} · {b} 은(는) 같은 팀으로 묶여 있어서 다른 팀이 될 수 없어요"
+    limit = (len(present) + 1) // 2
+    big = max(group.values(), key=len, default=set())
+    if len(big) > limit:
+        names = ", ".join(n for n in members if n in big)
+        return f"한 팀은 최대 {limit}명인데 {len(big)}명이 묶여요 ({names})"
+    return None
+
+
+def update_fixed_locked(kind: str, names: list[str]) -> bool:
+    """members.py 의 FIXED_SAME_TEAM / FIXED_DIFF_TEAM 에 변경을 저장한다. SQUAD_LOCK 을 잡은 상태에서 호출."""
+    path = SQUAD_REPO / "members.py"
+    same, diff = change_fixed(*read_fixed_pairs(), kind, names)
 
     def fmt(lst):
-        return "[" + ", ".join(f'("{x}", "{y}")' for x, y in lst) + "]"
+        return "[" + ", ".join("(" + ", ".join(f'"{x}"' for x in g) + ")" for g in lst) + "]"
 
     src = path.read_text(encoding="utf-8")
     src, n1 = re.subn(r"FIXED_SAME_TEAM\s*=\s*\[.*?\]", "FIXED_SAME_TEAM = " + fmt(same), src, count=1, flags=re.S)
@@ -1780,31 +2002,45 @@ def update_fixed_pair_locked(kind: str, a: str, b: str) -> bool:
 FIXED_WORDS = {"same": "같은팀", "diff": "다른팀", "none": "팀삭제", "all": "팀삭제 전체"}
 
 
-def _fixed_job(title: str, members: list[str], kind: str, a: str, b: str, seven: bool,
-               notify: str | None = None) -> None:
-    """백그라운드: git pull → 고정 조건 저장 → git push → 팀짜기 → push → 스쿼드 페이지 갱신. 실패하면 방에 알린다."""
-    what = FIXED_WORDS[kind] + (f" {a} · {b}" if a else "")
+def _fixed_job(title: str, members: list[str], kind: str, names: list[str], seven: bool,
+               notify: str | None = None, poll_id: str | None = None, positions: dict | None = None) -> None:
+    """백그라운드: git pull → 고정 조건 변경 → 팀짜기 → push → 스쿼드 페이지 갱신. 실패하면 방에 알린다.
+    고정을 거는 명령은 팀이 짜질 때만 저장한다 (안 되는 조건이 남아 다음 팀짜기까지 막히지 않게)."""
+    what = " ".join([FIXED_WORDS[kind], " · ".join(names)]).strip()
+    msg = f"고정 조건 변경: {FIXED_WORDS[kind]} {' '.join(names)}".strip()
+    path = SQUAD_REPO / "members.py"
+    adding = kind in ("same", "diff")
     fail = None
     with SQUAD_LOCK:
+        before = None
         try:
             pull_squad()
-            if not update_fixed_pair_locked(kind, a, b):
+            bad = fixed_conflict(*change_fixed(*read_fixed_pairs(), kind, names), members) if adding else None
+            before = path.read_text(encoding="utf-8")
+            if bad:
+                fail = f"{what} 저장 안 함: {bad}"
+            elif not update_fixed_locked(kind, names):
                 fail = f"{what} 저장 실패 (members.py 형식을 확인해 주세요)"
-            elif not push_squad(f"고정 조건 변경: {FIXED_WORDS[kind]} {a} {b}"):
-                fail = f"{what} 을(를) GitHub 에 저장하지 못했어요. 다시 입력해 주세요"
             else:
-                build_squad_html(members, "auto", seven)
-                _remember_squad_build(title)
-                pushed = push_squad(f"팀 구성 업데이트: {title}")
-                ok = publish_squad()
+                if not adding:  # 지우는 명령은 팀짜기와 상관없이 먼저 저장한다
+                    push_squad(msg)
+                pushed, ok = _build_and_publish_locked(title, members, "auto", seven, poll_id, positions,
+                                                       msg if adding else None)
                 print(f"고정 팀짜기 {title}: {'완료' if ok else '실패'}" + ("" if pushed else " (GitHub push 실패)"))
                 if not ok:
                     fail = f"{what} 은(는) 저장했지만 스쿼드 페이지를 갱신하지 못했어요. '팀다시짜기'로 다시 시도해 주세요"
                 elif not pushed:
-                    fail = f"{what} 은(는) 저장했지만 새 팀을 GitHub 에 저장하지 못했어요. '팀다시짜기'로 다시 시도해 주세요"
+                    fail = f"{what} 은(는) 팀에 적용했지만 GitHub 에 저장하지 못했어요. '팀다시짜기'로 다시 시도해 주세요"
         except Exception as e:
             print(f"고정 팀짜기 {title} 오류:", repr(e))
-            fail = f"{what} 처리 중 오류가 났어요 ({type(e).__name__}). 다시 입력해 주세요"
+            if adding:
+                if before is not None:
+                    path.write_text(before, encoding="utf-8")
+                why = ("조건을 모두 만족하는 팀을 찾지 못했어요. 묶는 인원을 줄여 보세요"
+                       if isinstance(e, ValueError) and "고정 조건" in str(e) else f"오류가 났어요 ({type(e).__name__})")
+                fail = f"{what} 저장 안 함: {why}"
+            else:
+                fail = f"{what} 처리 중 오류가 났어요 ({type(e).__name__}). '같은팀'으로 남은 고정을 확인해 주세요"
     if fail:  # 잠금을 푼 뒤에 알린다
         notify_room_sync(notify, f"⚠️ {fail}.")
 
@@ -1815,7 +2051,7 @@ def _clear_fixed_job(title: str, notify: str | None = None) -> None:
     with SQUAD_LOCK:
         try:
             pull_squad()
-            if not update_fixed_pair_locked("all", "", ""):
+            if not update_fixed_locked("all", []):
                 fail = "members.py 형식을 확인해 주세요"
             elif not push_squad(f"새 투표로 고정 조건 초기화: {title}"):
                 fail = "GitHub 에 저장하지 못했어요"
@@ -1830,12 +2066,12 @@ def start_clear_fixed_pairs(title: str, room: str | None = None) -> None:
     threading.Thread(target=_clear_fixed_job, args=(title, _notify_target(room=room)), daemon=True).start()
 
 
-def start_fixed_pair(kind: str, a: str, b: str, poll: dict) -> None:
-    """같은팀/다른팀 고정을 저장하고 팀을 백그라운드에서 다시 짠다. 실패하면 방에 알린다."""
+def start_fixed_pair(kind: str, names: list[str], poll: dict) -> None:
+    """같은팀/다른팀 고정을 바꾸고 팀을 백그라운드에서 다시 짠다. 실패하면 방에 알린다."""
     members = list(poll["attend"].values())
     seven = poll.get("place") == "조남"
-    threading.Thread(target=_fixed_job, args=(poll["title"], members, kind, a, b, seven, _notify_target(poll)),
-                     daemon=True).start()
+    threading.Thread(target=_fixed_job, args=(poll["title"], members, kind, names, seven, _notify_target(poll),
+                                              poll.get("id"), poll.get("merc_pos")), daemon=True).start()
 
 
 def make_team(room: str, no: int | None = None, game_mode: str = "auto") -> str:
@@ -1871,7 +2107,7 @@ def _poll_summary_base(p: dict) -> str:
     ])
 
 
-COMMANDS = {"도움말", "이름", "투표", "참석", "불참", "멤버", "스쿼드", "명단", "포지션", "등급", "신규", "장소", "날짜", "투표종료", "투표완료", "투표조회", "투표삭제", "용병", "팀짜기", "팀다시짜기", "시간", "연결", "선출", "같은팀", "다른팀", "팀삭제", "교체", "방키", "미응답", "휴면", "취준", "학생", "이력", "정기", "명단삭제", "등급시트", "회비", "지각", "노쇼", "이자", "지출", "회비시트", "지각시트", "노쇼시트", "이자시트", "지출시트", "지각삭제", "노쇼삭제", "이자삭제", "지출삭제", "결산시트", "마감", "멘션확인", "팀조회"}
+COMMANDS = {"도움말", "이름", "투표", "참석", "불참", "멤버", "스쿼드", "명단", "포지션", "등급", "신규", "장소", "날짜", "투표종료", "투표완료", "투표조회", "투표삭제", "용병", "팀짜기", "팀다시짜기", "시간", "연결", "선출", "같은팀", "다른팀", "팀삭제", "교체", "방키", "미응답", "휴면", "취준", "학생", "이력", "정기", "명단삭제", "등급시트", "회비", "지각", "노쇼", "이자", "지출", "회비시트", "지각시트", "노쇼시트", "이자시트", "지출시트", "지각삭제", "노쇼삭제", "이자삭제", "지출삭제", "결산시트", "마감", "멘션확인", "팀조회", "색변경"}
 ALIASES = {"투표완료": "투표종료"}  # 마감 전에 투표를 끝내는 말 두 가지 모두 같은 명령
 
 
@@ -2202,6 +2438,16 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
             print("팀 결과 읽기 오류:", repr(e))
             return f"⚠️ 팀 결과를 읽지 못했어요. 스쿼드 페이지에서 확인해 주세요: {SQUAD_URL}", []
 
+    if cmd == "색변경":  # 블랙팀 ↔ 화이트팀 유니폼 색 바꾸기 (팀 구성은 그대로)
+        try:
+            msg, built = swap_uniforms()
+        except (OSError, ValueError, KeyError) as e:
+            print("색변경 오류:", repr(e))
+            return f"⚠️ 색을 바꾸지 못했어요. ({type(e).__name__})", []
+        if built:
+            add_history(built, _actor_name(user_key), cmd, "블랙팀 ↔ 화이트팀", now)
+        return msg, []
+
     if cmd == "멘션확인":  # 정기 투표 방에서 멘션이 되는 사람 / 안 되는 사람
         mroom = WEEKLY_POLL["room"]
         keys = room_key_names(mroom)
@@ -2476,7 +2722,7 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
         att = list(poll["attend"].values())
         if len(att) < 6:
             return f"팀을 짜려면 참석자가 6명 이상이어야 해요. (현재 {len(att)}명)", []
-        start_fixed_pair("all", "", "", poll)
+        start_fixed_pair("all", [], poll)
         return ("✅ 같은팀/다른팀 고정 조건을 모두 지웠어요.\n"
                 "⚽ 저장한 뒤 팀을 다시 짜는 중이에요. 잠시 후 스쿼드 페이지에 반영됩니다."), []
 
@@ -2487,12 +2733,13 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
             except Exception as e:
                 print("고정 조건 읽기 오류:", repr(e))
                 return "⚠️ 고정 조건을 읽지 못했어요. (스쿼드 저장소의 members.py 확인 필요)", []
-            fmt = lambda lst: ", ".join(f"{x} · {y}" for x, y in lst) if lst else "없음"
+            fmt = lambda lst: ", ".join(" · ".join(g) for g in lst) if lst else "없음"
             return f"📌 팀 고정\n같은 팀: {fmt(same)}\n다른 팀: {fmt(diff)}", []
-        if len(args) != 2:
-            return "사용법: 같은팀 [이름1] [이름2] / 다른팀 [이름1] [이름2] / 팀삭제 [이름1] [이름2] (전체 초기화는 팀삭제만)\n이름 없이 같은팀 또는 다른팀 → 지금 고정 조회\n예) 같은팀 김민규 김기항", []
-        if args[0] == args[1]:
-            return "같은 사람끼리는 묶을 수 없어요.", []
+        if len(args) < 2 or (cmd == "다른팀" and len(args) != 2):
+            return ("사용법: 같은팀 [이름1] [이름2] (이름3) … / 다른팀 [이름1] [이름2] / 팀삭제 [이름1] [이름2] (전체 초기화는 팀삭제만)\n"
+                    "이름 없이 같은팀 또는 다른팀 → 지금 고정 조회\n예) 같은팀 김민규 김기항 이성학"), []
+        if len(set(args)) != len(args):
+            return "같은 이름이 두 번 들어 있어요.", []
         poll = latest_poll_any_room()
         if poll is None:
             raise PollError(NO_POLL, 404)
@@ -2505,14 +2752,23 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
         if len(att) < 6:
             return f"팀을 짜려면 참석자가 6명 이상이어야 해요. (현재 {len(att)}명)", []
         kind = {"같은팀": "same", "다른팀": "diff", "팀삭제": "none"}[cmd]
-        start_fixed_pair(kind, args[0], args[1], poll)
+        if kind != "none":  # 안 되는 조건은 미리 알려 준다 (최종 확인은 백그라운드 작업에서 다시 한다)
+            try:
+                bad = fixed_conflict(*change_fixed(*read_fixed_pairs(), kind, args), att)
+            except Exception as e:
+                print("고정 조건 확인 건너뜀:", repr(e))
+                bad = None
+            if bad:
+                return f"⚠️ {bad}.\n지금 고정은 '같은팀'으로 볼 수 있고, '팀삭제 [이름1] [이름2]'로 지울 수 있어요.", []
+        start_fixed_pair(kind, args, poll)
+        who = " · ".join(args)
         if kind == "none":
-            head = f"✅ {args[0]} · {args[1]} 고정 조건을 지웠어요."
-            add_history(poll, _actor_name(user_key), cmd, f"고정 해제: {args[0]} · {args[1]}", now)
+            head = f"✅ {who} 고정 조건을 지웠어요."
+            add_history(poll, _actor_name(user_key), cmd, f"고정 해제: {who}", now)
         else:
             word = "같은 팀" if kind == "same" else "다른 팀"
-            head = f"✅ {args[0]} · {args[1]} → {word}으로 고정했어요."
-            add_history(poll, _actor_name(user_key), cmd, f"{word} 고정: {args[0]} · {args[1]}", now)
+            head = f"✅ {who} → {word}으로 고정했어요."
+            add_history(poll, _actor_name(user_key), cmd, f"{word} 고정: {who}", now)
         return (f"{head}\n"
                 f"⚽ 저장한 뒤 팀을 다시 짜는 중이에요. 잠시 후 스쿼드 페이지에 반영됩니다."), []
 
@@ -2593,15 +2849,29 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
         except ValueError:
             return "따옴표가 짝이 맞지 않아요. 예) 용병 261017 \"홍 길동\" 김철수", []
         if not tokens:
-            return "사용법: 용병 이름 [이름2 ...]  예) 용병 홍길동 (최근 투표에 추가)", []
-        date_str, names = None, tokens  # 항상 가장 최근 투표에 추가
-        poll, added, skipped = add_mercenaries(room, date_str, names, now)
+            return MERC_USAGE, []
+        names, positions = parse_mercenary_tokens(tokens)
+        registered = set()
+        if positions:  # 정식 선수는 '포지션' 명령으로만 바꾼다
+            registered = (set(_load_squad_module("grades.py").PLAYER_ABILITIES)
+                          | set(_load_squad_module("positions.py").PLAYER_POSITIONS))
+        poll, added, skipped = add_mercenaries(room, None, names, now)  # 항상 가장 최근 투표에 추가
+        poll, changed = set_merc_positions(room, poll["id"],
+                                           {n: v for n, v in positions.items() if n not in registered})
         lines = []
         if added:
             lines.append(f"용병 {', '.join(added)}님을 '{poll['title']}' 참석자에 추가했어요.")
-        if skipped:
-            lines.append(f"이미 명단에 있어요: {', '.join(skipped)}")
-        return _regen_or_card(poll, now, "\n".join(lines), bool(added))
+        if changed:
+            text = ", ".join(f"{n} {'/'.join(v)}" for n, v in changed.items())
+            lines.append(f"📍 용병 포지션: {text} (이번 투표에만 적용)")
+            add_history(poll, _actor_name(user_key), cmd, f"용병 포지션: {text}", now)
+        already = [n for n in skipped if n not in changed]
+        if already:
+            lines.append(f"이미 명단에 있어요: {', '.join(already)}")
+        for n in positions:
+            if n in registered:
+                lines.append(f"{n} 님은 등록된 선수예요. 포지션은 '포지션 {n} {'/'.join(positions[n])}'로 바꿔 주세요.")
+        return _regen_or_card(poll, now, "\n".join(lines), bool(added or changed))
 
     if cmd == "투표종료":
         no = _parse_no(args[0]) if args else None
