@@ -51,7 +51,7 @@ WEEKLY_POLL = {
 }
 USERS_FILE = HERE / "users.json"
 ROOM_MEMBERS_FILE = HERE / "room_members.json"
-SQUAD_STATE_FILE = HERE / "squad_state.json"  # 스쿼드 페이지에 지금 올라간 팀이 어느 투표 것인지 (팀 작업 스레드만 씀)
+SQUAD_STATE_FILE = HERE / "squad_state.json"  # 스쿼드 페이지에 지금 올라간 팀이 어느 투표 것인지 (SQUAD_LOCK 안에서만 씀)
 DORMANT_FILE = HERE / "dormant.json"  # 휴면 인원 (미응답 명단에서 제외)  # 방별 botUserKey -> 이름 (이 방에서 실제로 쓰인 키만)
 SETTINGS_FILE = HERE / "settings.json"  # 경기 시간 같은 설정 (깃에 올리지 않음)
 LINK_FILE = HERE / "link_codes.json"  # 일반/오픈채팅 연결용 임시 코드 (깃에 올리지 않음)
@@ -663,6 +663,28 @@ MERC_USAGE = ("사용법: 용병 [이름1] (포지션) [이름2] (포지션) …
               "포지션은 1순위/2순위 두 개예요. (ST, CM, RB, LB, CB)")
 
 
+# 봇이 쓰지 않는 포지션 이름. 용병 이름으로 잘못 등록되지 않게 막는 데만 쓴다
+OTHER_POSITIONS = {"GK", "LW", "RW", "LM", "RM", "DM", "AM", "CF", "SS", "WB", "FW", "MF", "DF", "FP", "PV",
+                   "CDM", "CAM", "LWB", "RWB"}
+OTHER_POSITION_WORDS = {"공격수", "미드필더", "수비수", "골키퍼", "키퍼"}
+
+
+def _wrong_position(tok: str, after_name: bool) -> bool:
+    """올바른 포지션은 아니지만 포지션을 쓰려던 것으로 보이는 글자인지 (GK, STLW, CN …)."""
+    if tok in OTHER_POSITION_WORDS:
+        return True
+    if not re.fullmatch(r"[A-Za-z]+", tok):
+        return False
+    up = tok.upper()
+    known = POSITION_CODES | OTHER_POSITIONS
+    if up in OTHER_POSITIONS:
+        return True
+    if len(up) == 4:  # 두 포지션을 붙여 쓴 경우. 대문자면 한쪽만 맞아도 오타로 본다 (Stan 같은 이름은 통과)
+        hits = [up[:2] in known, up[2:] in known]
+        return all(hits) or (tok == up and any(hits))
+    return after_name and len(up) == 2 and tok == up
+
+
 def parse_mercenary_tokens(tokens: list[str]) -> tuple[list[str], dict]:
     """['홍길동', 'ST/CB', '김철수'] → (['홍길동', '김철수'], {'홍길동': ['ST', 'CB']}).
     포지션은 바로 앞 이름에 붙는다 (ST/CB, STCB, ST CB 모두 가능)."""
@@ -678,6 +700,8 @@ def parse_mercenary_tokens(tokens: list[str]) -> tuple[list[str], dict]:
     for tok in tokens:
         letters = letters_if_position(tok)
         if letters is None:
+            if _wrong_position(tok, bool(names)):
+                raise PollError(f"'{tok}' 은(는) 쓸 수 없는 포지션이에요. 아무도 추가하지 않았어요.\n{MERC_USAGE}")
             if tok not in names:
                 names.append(tok)
             last = tok
@@ -692,6 +716,18 @@ def parse_mercenary_tokens(tokens: list[str]) -> tuple[list[str], dict]:
             raise PollError(f"{n} 님의 포지션을 확인해 주세요.\n{MERC_USAGE}")
         positions[n] = [first, second]
     return names, positions
+
+
+def registered_player(name: str, abilities: set, positions: set) -> str | None:
+    """팀을 짤 때 이 이름이 어느 등록 선수로 처리되는지 (용병이면 None).
+    스쿼드 resolve_name 과 같은 규칙: 똑같은 이름 → 등록명의 뒷부분과 같은 선수 한 명 ('다엘' → '한다엘')."""
+    if name in abilities:
+        return name
+    hits = sorted(n for n in abilities if n.endswith(name))
+    if len(hits) > 1:
+        raise PollError(f"'{name}' 은(는) 등록된 선수 여러 명과 겹쳐요: {', '.join(hits)}\n"
+                        "성까지 붙여서 다시 입력해 주세요. 아무도 추가하지 않았어요.")
+    return hits[0] if hits else (name if name in positions else None)
 
 
 def set_merc_positions(room: str, poll_id: str, positions: dict) -> tuple[dict, dict]:
@@ -1474,25 +1510,50 @@ def build_squad_html(members: list[str], game_mode: str = "auto", seven: bool = 
 
 
 def push_squad(commit_msg: str) -> bool:
-    """weekenders-futsal 레포에 index.html 커밋·push. 성공하면 True."""
+    """weekenders-futsal 레포의 members.py 를 커밋·push. 성공하면 True.
+    시간 초과 같은 오류도 False 로 돌려준다 (페이지를 올리는 다음 단계까지 멈추지 않게)."""
     import subprocess
 
     def run(*args):
         return subprocess.run(["git", *args], cwd=SQUAD_REPO,
                               capture_output=True, text=True, timeout=60)
 
-    run("add", "members.py")  # index.html 은 푸시하지 않는다 (웹 폴더로만 복사). 인원 저장(members.py)만 커밋
-    # 커밋할 것(members.py)이 있는지만 본다. 새로 만든 index.html 은 늘 바뀌어 있지만 커밋 대상이 아니다
-    if run("diff", "--cached", "--quiet").returncode != 0:
-        r = run("commit", "-m", commit_msg)
+    def nothing_to_push() -> bool:  # 원격에 없는 커밋이 하나도 없는지 (확인할 수 없으면 False)
+        branch = run("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        r = run("rev-list", "--count", f"origin/{branch}..HEAD")
+        return r.returncode == 0 and r.stdout.strip() == "0"
+
+    try:
+        run("add", "members.py")  # index.html 은 푸시하지 않는다 (웹 폴더로만 복사). 인원 저장(members.py)만 커밋
+        # 커밋할 것(members.py)이 있는지만 본다. 새로 만든 index.html 은 늘 바뀌어 있지만 커밋 대상이 아니다
+        if run("diff", "--cached", "--quiet").returncode != 0:
+            r = run("commit", "-m", commit_msg)
+            if r.returncode != 0:
+                print("squad commit 실패:", r.stderr or r.stdout)
+                return False
+        if nothing_to_push():
+            return True
+        r = run("push", "origin", "HEAD")  # 지난번에 못 올린 커밋이 있으면 같이 올라간다
         if r.returncode != 0:
-            print("squad commit 실패:", r.stderr or r.stdout)
+            # 올릴 커밋이 없어도 로컬이 원격보다 뒤처져 있으면 거절된다 → 원격을 다시 확인해 본다
+            if run("fetch", "origin").returncode == 0 and nothing_to_push():
+                return True
+            print("squad push 실패:", r.stderr)
             return False
-    r = run("push", "origin", "HEAD")  # 바뀐 게 없어도 지난번에 못 올린 커밋이 있으면 같이 올라간다
-    if r.returncode != 0:
-        print("squad push 실패:", r.stderr)
+        return True
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("squad push 오류:", repr(e))
         return False
-    return True
+
+
+def _squad_head() -> str | None:
+    """스쿼드 레포의 지금 커밋 (확인할 수 없으면 None)."""
+    import subprocess
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=SQUAD_REPO, capture_output=True, text=True, timeout=60)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 def pull_squad() -> bool:
@@ -1630,6 +1691,7 @@ def notify_room_sync(room: str | None, text: str) -> None:
         print("실패 알림 전송 오류:", repr(e))
 
 
+MIN_SELF_PLAYERS = 10  # 이 인원부터 블랙/화이트로 나누고 고정 조건을 쓴다 (모자라면 외부 매칭)
 MIN_TEAM_PLAYERS = 6  # 팀을 짤 수 있는 최소 인원 (매칭 6명↑, 자체 10명↑)
 
 
@@ -1647,22 +1709,20 @@ def _build_and_publish_locked(title: str, members: list[str], game_mode: str, se
     swapped = bool(st.get("swapped")) and poll_id is not None and st.get("poll_id") == poll_id
     if swapped:  # 같은 투표의 팀을 다시 짜도 '색변경' 은 유지한다
         path = SQUAD_REPO / "index.html"
+        new = None
         try:
             new = swap_team_colors(path.read_text(encoding="utf-8"))
-            if new:
-                path.write_text(new, encoding="utf-8")
-        except ValueError as e:
+        except Exception as e:  # 페이지 형식이 바뀌었어도 새 팀은 기본 색으로 올린다
             print("색변경 유지 실패:", repr(e))
             swapped = False
+        if new:
+            path.write_text(new, encoding="utf-8")
     pushed = push_squad(commit_msg or f"팀 구성 업데이트: {title}")  # GitHub 에 커밋·푸시
     ok = publish_squad()  # VM 웹 페이지 갱신
     if ok:
         _save(SQUAD_STATE_FILE, {"title": title, "poll_id": poll_id, "swapped": swapped,
                                  "at": now_kst().isoformat()})
     return pushed, ok
-
-
-
 
 
 def _squad_job(title: str, members: list[str], game_mode: str, seven: bool = False, reset_members: bool = False,
@@ -1926,6 +1986,12 @@ def swap_uniforms() -> tuple[str, dict | None]:
         tmp = path.with_name("index.html.tmp")
         tmp.write_text(new, encoding="utf-8")
         tmp.replace(path)
+        try:  # 봇 폴더의 복사본도 맞춘다 (실패해도 웹페이지는 이미 바뀌었으므로 계속한다)
+            home_tmp = HERE / "index.html.tmp"
+            home_tmp.write_text(new, encoding="utf-8")
+            home_tmp.replace(HERE / "index.html")
+        except OSError as e:
+            print("색변경: 봇 폴더 복사 실패:", repr(e))
         if built:
             state.update(title=built["title"], poll_id=built.get("id"))
         state["swapped"] = not state.get("swapped")
@@ -1944,6 +2010,12 @@ def read_fixed_pairs() -> tuple[list[tuple], list[tuple]]:
         m = re.search(key + r"\s*=\s*(\[.*?\])", src, flags=re.S)
         out.append([tuple(x) for x in ast.literal_eval(m.group(1))] if m else [])
     return out[0], out[1]
+
+
+def fixed_text(same: list[tuple], diff: list[tuple]) -> str:
+    def fmt(lst):
+        return ", ".join(" · ".join(g) for g in lst) if lst else "없음"
+    return f"📌 팀 고정\n같은 팀: {fmt(same)}\n다른 팀: {fmt(diff)}"
 
 
 def change_fixed(same: list[tuple], diff: list[tuple], kind: str, names: list[str]) -> tuple[list, list]:
@@ -1973,6 +2045,8 @@ def fixed_conflict(same: list[tuple], diff: list[tuple], members: list[str]) -> 
     for a, b in diff:
         if a in present and b in present and b in group[a]:
             return f"{a} · {b} 은(는) 같은 팀으로 묶여 있어서 다른 팀이 될 수 없어요"
+    if len(members) < MIN_SELF_PLAYERS:  # 팀을 나누지 않으므로 팀당 인원은 따지지 않는다
+        return None
     limit = (len(present) + 1) // 2
     big = max(group.values(), key=len, default=set())
     if len(big) > limit:
@@ -2002,47 +2076,68 @@ def update_fixed_locked(kind: str, names: list[str]) -> bool:
 FIXED_WORDS = {"same": "같은팀", "diff": "다른팀", "none": "팀삭제", "all": "팀삭제 전체"}
 
 
-def _fixed_job(title: str, members: list[str], kind: str, names: list[str], seven: bool,
-               notify: str | None = None, poll_id: str | None = None, positions: dict | None = None) -> None:
-    """백그라운드: git pull → 고정 조건 변경 → 팀짜기 → push → 스쿼드 페이지 갱신. 실패하면 방에 알린다.
-    고정을 거는 명령은 팀이 짜질 때만 저장한다 (안 되는 조건이 남아 다음 팀짜기까지 막히지 않게)."""
-    what = " ".join([FIXED_WORDS[kind], " · ".join(names)]).strip()
+def _fixed_job(poll: dict, kind: str, names: list[str], actor: str, notify: str | None = None) -> None:
+    """백그라운드: git pull → 고정 조건 변경 → 팀짜기 → push → 스쿼드 페이지 갱신. 안 되면 방에 알린다.
+    고정을 거는 명령은 팀이 짜질 때만 저장하고, 이력은 실제로 바뀐 뒤에만 남긴다."""
+    title, members = poll["title"], list(poll["attend"].values())
+    seven = poll.get("place") == "조남"
+    who = " · ".join(names)
+    what = f"{FIXED_WORDS[kind]} {who}".strip()
     msg = f"고정 조건 변경: {FIXED_WORDS[kind]} {' '.join(names)}".strip()
     path = SQUAD_REPO / "members.py"
     adding = kind in ("same", "diff")
-    fail = None
+    note, saved = None, False
     with SQUAD_LOCK:
-        before = None
+        before = head = None
         try:
             pull_squad()
-            bad = fixed_conflict(*change_fixed(*read_fixed_pairs(), kind, names), members) if adding else None
-            before = path.read_text(encoding="utf-8")
+            old = read_fixed_pairs()
+            new = change_fixed(*old, kind, names)
+            bad = fixed_conflict(*new, members) if adding else None
+            before, head = path.read_text(encoding="utf-8"), _squad_head()
             if bad:
-                fail = f"{what} 저장 안 함: {bad}"
+                note = f"⚠️ {what} 저장 안 함: {bad}."
+            elif kind == "none" and new == old:  # 지울 게 없으면 팀도 다시 짜지 않는다
+                note = f"ℹ️ {who} 이(가) 모두 들어 있는 고정이 없어서 지우지 않았어요.\n\n{fixed_text(*old)}"
             elif not update_fixed_locked(kind, names):
-                fail = f"{what} 저장 실패 (members.py 형식을 확인해 주세요)"
+                note = f"⚠️ {what} 저장 실패 (members.py 형식을 확인해 주세요)."
             else:
                 if not adding:  # 지우는 명령은 팀짜기와 상관없이 먼저 저장한다
+                    saved = True
                     push_squad(msg)
-                pushed, ok = _build_and_publish_locked(title, members, "auto", seven, poll_id, positions,
-                                                       msg if adding else None)
+                pushed, ok = _build_and_publish_locked(title, members, "auto", seven, poll.get("id"),
+                                                       poll.get("merc_pos"), msg if adding else None)
+                saved = True
                 print(f"고정 팀짜기 {title}: {'완료' if ok else '실패'}" + ("" if pushed else " (GitHub push 실패)"))
                 if not ok:
-                    fail = f"{what} 은(는) 저장했지만 스쿼드 페이지를 갱신하지 못했어요. '팀다시짜기'로 다시 시도해 주세요"
+                    note = f"⚠️ {what} 은(는) 저장했지만 스쿼드 페이지를 갱신하지 못했어요. '팀다시짜기'로 다시 시도해 주세요."
                 elif not pushed:
-                    fail = f"{what} 은(는) 팀에 적용했지만 GitHub 에 저장하지 못했어요. '팀다시짜기'로 다시 시도해 주세요"
+                    note = f"⚠️ {what} 은(는) 팀에 적용했지만 GitHub 에 저장하지 못했어요. '팀다시짜기'로 다시 시도해 주세요."
         except Exception as e:
             print(f"고정 팀짜기 {title} 오류:", repr(e))
-            if adding:
+            err = type(e).__name__
+            if not adding:
+                note = f"⚠️ {what} 처리 중 오류가 났어요 ({err}). '같은팀'으로 남은 고정을 확인해 주세요."
+            elif head and _squad_head() not in (None, head):  # 이미 커밋했으면 되돌리지 않는다
+                saved = True
+                note = f"⚠️ {what} 은(는) 저장했지만 마무리하지 못했어요 ({err}). '팀다시짜기'로 다시 시도해 주세요."
+            else:
                 if before is not None:
                     path.write_text(before, encoding="utf-8")
                 why = ("조건을 모두 만족하는 팀을 찾지 못했어요. 묶는 인원을 줄여 보세요"
-                       if isinstance(e, ValueError) and "고정 조건" in str(e) else f"오류가 났어요 ({type(e).__name__})")
-                fail = f"{what} 저장 안 함: {why}"
-            else:
-                fail = f"{what} 처리 중 오류가 났어요 ({type(e).__name__}). '같은팀'으로 남은 고정을 확인해 주세요"
-    if fail:  # 잠금을 푼 뒤에 알린다
-        notify_room_sync(notify, f"⚠️ {fail}.")
+                       if isinstance(e, ValueError) and "고정 조건" in str(e) else f"오류가 났어요 ({err})")
+                note = f"⚠️ {what} 저장 안 함: {why}."
+    # 여기부터는 SQUAD_LOCK 을 푼 상태 (_STATE_LOCK 을 잡은 명령이 SQUAD_LOCK 을 기다릴 수 있다)
+    if saved:
+        change = {"same": f"같은 팀 고정: {who}", "diff": f"다른 팀 고정: {who}",
+                  "none": f"고정 해제: {who}", "all": "고정 전체 해제"}[kind]
+        try:
+            with _STATE_LOCK:
+                add_history(poll, actor, FIXED_WORDS[kind].split()[0], change)
+        except Exception as e:
+            print("고정 이력 기록 오류:", repr(e))
+    if note:
+        notify_room_sync(notify, note)
 
 
 def _clear_fixed_job(title: str, notify: str | None = None) -> None:
@@ -2066,12 +2161,9 @@ def start_clear_fixed_pairs(title: str, room: str | None = None) -> None:
     threading.Thread(target=_clear_fixed_job, args=(title, _notify_target(room=room)), daemon=True).start()
 
 
-def start_fixed_pair(kind: str, names: list[str], poll: dict) -> None:
-    """같은팀/다른팀 고정을 바꾸고 팀을 백그라운드에서 다시 짠다. 실패하면 방에 알린다."""
-    members = list(poll["attend"].values())
-    seven = poll.get("place") == "조남"
-    threading.Thread(target=_fixed_job, args=(poll["title"], members, kind, names, seven, _notify_target(poll),
-                                              poll.get("id"), poll.get("merc_pos")), daemon=True).start()
+def start_fixed_pair(kind: str, names: list[str], poll: dict, actor: str) -> None:
+    """같은팀/다른팀 고정을 바꾸고 팀을 백그라운드에서 다시 짠다. 안 되면 방에 알린다."""
+    threading.Thread(target=_fixed_job, args=(poll, kind, names, actor, _notify_target(poll)), daemon=True).start()
 
 
 def make_team(room: str, no: int | None = None, game_mode: str = "auto") -> str:
@@ -2441,7 +2533,7 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
     if cmd == "색변경":  # 블랙팀 ↔ 화이트팀 유니폼 색 바꾸기 (팀 구성은 그대로)
         try:
             msg, built = swap_uniforms()
-        except (OSError, ValueError, KeyError) as e:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             print("색변경 오류:", repr(e))
             return f"⚠️ 색을 바꾸지 못했어요. ({type(e).__name__})", []
         if built:
@@ -2722,9 +2814,9 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
         att = list(poll["attend"].values())
         if len(att) < 6:
             return f"팀을 짜려면 참석자가 6명 이상이어야 해요. (현재 {len(att)}명)", []
-        start_fixed_pair("all", [], poll)
-        return ("✅ 같은팀/다른팀 고정 조건을 모두 지웠어요.\n"
-                "⚽ 저장한 뒤 팀을 다시 짜는 중이에요. 잠시 후 스쿼드 페이지에 반영됩니다."), []
+        start_fixed_pair("all", [], poll, _actor_name(user_key))
+        return ("🗑️ 같은팀/다른팀 고정 조건을 모두 지우고 팀을 다시 짜는 중이에요.\n"
+                "잠시 후 스쿼드 페이지에 반영돼요. 안 되면 이 방에 알려드릴게요."), []
 
     if cmd in ("같은팀", "다른팀", "팀삭제"):  # 팀삭제 김민규 김기항 → 두 사람의 고정 조건 삭제 / 같은팀 김민규 김기항 → 같은 팀 고정 / 다른팀 … → 다른 팀 고정 (저장 후 팀 다시 짜기)
         if not args and cmd in ("같은팀", "다른팀"):  # 이름 없이 → 지금 걸린 고정 조건 조회
@@ -2733,8 +2825,7 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
             except Exception as e:
                 print("고정 조건 읽기 오류:", repr(e))
                 return "⚠️ 고정 조건을 읽지 못했어요. (스쿼드 저장소의 members.py 확인 필요)", []
-            fmt = lambda lst: ", ".join(" · ".join(g) for g in lst) if lst else "없음"
-            return f"📌 팀 고정\n같은 팀: {fmt(same)}\n다른 팀: {fmt(diff)}", []
+            return fixed_text(same, diff), []
         if len(args) < 2 or (cmd == "다른팀" and len(args) != 2):
             return ("사용법: 같은팀 [이름1] [이름2] (이름3) … / 다른팀 [이름1] [이름2] / 팀삭제 [이름1] [이름2] (전체 초기화는 팀삭제만)\n"
                     "이름 없이 같은팀 또는 다른팀 → 지금 고정 조회\n예) 같은팀 김민규 김기항 이성학"), []
@@ -2760,17 +2851,17 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
                 bad = None
             if bad:
                 return f"⚠️ {bad}.\n지금 고정은 '같은팀'으로 볼 수 있고, '팀삭제 [이름1] [이름2]'로 지울 수 있어요.", []
-        start_fixed_pair(kind, args, poll)
+        start_fixed_pair(kind, args, poll, _actor_name(user_key))  # 이력은 실제로 저장된 뒤에 남긴다
         who = " · ".join(args)
         if kind == "none":
-            head = f"✅ {who} 고정 조건을 지웠어요."
-            add_history(poll, _actor_name(user_key), cmd, f"고정 해제: {who}", now)
+            head = f"🗑️ {who} 고정 조건을 지우고 팀을 다시 짜는 중이에요."
         else:
-            word = "같은 팀" if kind == "same" else "다른 팀"
-            head = f"✅ {who} → {word}으로 고정했어요."
-            add_history(poll, _actor_name(user_key), cmd, f"{word} 고정: {who}", now)
-        return (f"{head}\n"
-                f"⚽ 저장한 뒤 팀을 다시 짜는 중이에요. 잠시 후 스쿼드 페이지에 반영됩니다."), []
+            head = f"📌 {who} → {'같은 팀' if kind == 'same' else '다른 팀'}으로 팀을 다시 짜는 중이에요."
+        text = f"{head}\n잠시 후 스쿼드 페이지에 반영돼요. 안 되면 이 방에 알려드릴게요."
+        if kind != "none" and len(att) < MIN_SELF_PLAYERS:
+            text += (f"\nℹ️ 지금 참석자가 {len(att)}명이라 고정은 저장만 하고 적용되지 않아요. "
+                     f"({MIN_SELF_PLAYERS}명부터 적용)")
+        return text, []
 
     if cmd in ("팀짜기", "팀다시짜기"):  # 팀다시짜기 = 같은 동작 (현재 참석자로 팀을 다시 짜고 members.py 교체)
         # 팀짜기 → 최근 투표 참석자로 자동 모드(인원 따라 매칭/자체) / 팀짜기 2 → 2번 투표
@@ -2851,10 +2942,12 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
         if not tokens:
             return MERC_USAGE, []
         names, positions = parse_mercenary_tokens(tokens)
-        registered = set()
-        if positions:  # 정식 선수는 '포지션' 명령으로만 바꾼다
-            registered = (set(_load_squad_module("grades.py").PLAYER_ABILITIES)
-                          | set(_load_squad_module("positions.py").PLAYER_POSITIONS))
+        registered = {}  # 입력한 이름 → 등록된 선수 이름. 정식 선수는 '포지션' 명령으로만 바꾼다
+        if positions:
+            abilities = set(_load_squad_module("grades.py").PLAYER_ABILITIES)
+            table = set(_load_squad_module("positions.py").PLAYER_POSITIONS)
+            found = {n: registered_player(n, abilities, table) for n in positions}
+            registered = {n: full for n, full in found.items() if full}
         poll, added, skipped = add_mercenaries(room, None, names, now)  # 항상 가장 최근 투표에 추가
         poll, changed = set_merc_positions(room, poll["id"],
                                            {n: v for n, v in positions.items() if n not in registered})
@@ -2870,7 +2963,9 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
             lines.append(f"이미 명단에 있어요: {', '.join(already)}")
         for n in positions:
             if n in registered:
-                lines.append(f"{n} 님은 등록된 선수예요. 포지션은 '포지션 {n} {'/'.join(positions[n])}'로 바꿔 주세요.")
+                full = registered[n]
+                who = f"{n} 님은 등록된 선수예요." if full == n else f"{n} 님은 팀을 짤 때 등록된 선수 {full} 님으로 처리돼요."
+                lines.append(f"{who} 포지션은 '포지션 {full} {'/'.join(positions[n])}'로 바꿔 주세요.")
         return _regen_or_card(poll, now, "\n".join(lines), bool(added or changed))
 
     if cmd == "투표종료":
