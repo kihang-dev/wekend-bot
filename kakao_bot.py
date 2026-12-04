@@ -79,6 +79,9 @@ HELP_TEXT = """📖 위켄봇 사용법
 • 멤버 / 미응답
 • 용병 [이름1] (포지션) (이름2) (포지션) …
    예) 용병 홍길동 ST/CB 김철수
+• 용병 [이름] (포지션) (N점) — 이번 투표만, 등록 선수도 점수 가능
+   예) 용병 이성학 20점 / 용병 홍길동 ST/CB 15점
+• 용병 (이름1) … 포지션삭제·점수삭제 — 이름 생략 = 전체
 ⏰ 마감: 다음 주 수요일 23:00
 
 🛠 투표 관리
@@ -101,6 +104,10 @@ HELP_TEXT = """📖 위켄봇 사용법
    마감 후 고정 (새 투표 때 초기화)
 • 같은팀·다른팀 — 이름 없이 = 지금 고정 조회
 • 팀삭제 ([이름1] [이름2]) — 생략 = 고정 전체 삭제
+• 휴식 [경기] [이름1] (이름2) … — 그 경기에 꼭 쉬기
+   예) 휴식 2경기 김기항 / 휴식 2,3,4경기 김기항
+• 휴식 — 지정 조회 / 휴식삭제 (이름) — 생략 = 전체
+• 점수 (이름1) … — 생략 = 전체 (용병 포함)
 
 👥 선수
 • 명단 / 명단삭제 [이름]
@@ -660,7 +667,10 @@ def delete_poll(room: str, no: int | None = None) -> str:
 
 MERC_USAGE = ("사용법: 용병 [이름1] (포지션) [이름2] (포지션) …\n"
               "예) 용병 홍길동 ST/CB 김철수\n"
-              "포지션은 1순위/2순위 두 개예요. (ST, CM, RB, LB, CB)")
+              "포지션은 1순위/2순위 두 개예요. (ST, CM, RB, LB, CB)\n"
+              "점수(이번 투표만): 용병 홍길동 15점 — 1~40점, 등록 선수도 가능\n"
+              "삭제: 용병 홍길동 포지션삭제 / 용병 홍길동 점수삭제 (이름 생략 = 전체)")
+MERC_SCORE_MIN, MERC_SCORE_MAX = 1, 40
 
 
 # 봇이 쓰지 않는 포지션 이름. 용병 이름으로 잘못 등록되지 않게 막는 데만 쓴다
@@ -685,9 +695,9 @@ def _wrong_position(tok: str, after_name: bool) -> bool:
     return after_name and len(up) == 2 and tok == up
 
 
-def parse_mercenary_tokens(tokens: list[str]) -> tuple[list[str], dict]:
-    """['홍길동', 'ST/CB', '김철수'] → (['홍길동', '김철수'], {'홍길동': ['ST', 'CB']}).
-    포지션은 바로 앞 이름에 붙는다 (ST/CB, STCB, ST CB 모두 가능)."""
+def parse_mercenary_tokens(tokens: list[str]) -> tuple[list[str], dict, dict]:
+    """['홍길동', 'ST/CB', '15점', '김철수'] → (['홍길동', '김철수'], {'홍길동': ['ST', 'CB']}, {'홍길동': 15}).
+    포지션·점수는 바로 앞 이름에 붙는다 (ST/CB, STCB, ST CB 모두 가능)."""
     def letters_if_position(tok: str) -> str | None:
         if not re.fullmatch(r"[A-Za-z/·]+", tok):
             return None
@@ -696,8 +706,19 @@ def parse_mercenary_tokens(tokens: list[str]) -> tuple[list[str], dict]:
         looks = "/" in tok or "·" in tok or (codes and all(c in POSITION_CODES for c in codes))
         return letters if looks else None
 
-    names, raw = [], {}
+    names, raw, scores = [], {}, {}
     for tok in tokens:
+        m = re.fullmatch(r"(\d+)점", tok)
+        if m:
+            if not names:
+                raise PollError(MERC_USAGE)
+            v = int(m.group(1))
+            if not MERC_SCORE_MIN <= v <= MERC_SCORE_MAX:
+                raise PollError(f"점수는 {MERC_SCORE_MIN}~{MERC_SCORE_MAX}점으로 입력해 주세요. 아무것도 바꾸지 않았어요.")
+            scores[last] = v
+            continue
+        if re.fullmatch(r"\d+", tok) or tok == "점수":  # '15' 처럼 '점'을 빼면 이름으로 추가되지 않게 막는다
+            raise PollError(f"'{tok}' 을(를) 알 수 없어요. 점수는 '15점'처럼 써 주세요. 아무것도 바꾸지 않았어요.\n{MERC_USAGE}")
         letters = letters_if_position(tok)
         if letters is None:
             if _wrong_position(tok, bool(names)):
@@ -715,7 +736,7 @@ def parse_mercenary_tokens(tokens: list[str]) -> tuple[list[str], dict]:
         if first not in POSITION_CODES or second not in POSITION_CODES:
             raise PollError(f"{n} 님의 포지션을 확인해 주세요.\n{MERC_USAGE}")
         positions[n] = [first, second]
-    return names, positions
+    return names, positions, scores
 
 
 def registered_player(name: str, abilities: set, positions: set) -> str | None:
@@ -728,6 +749,218 @@ def registered_player(name: str, abilities: set, positions: set) -> str | None:
         raise PollError(f"'{name}' 은(는) 등록된 선수 여러 명과 겹쳐요: {', '.join(hits)}\n"
                         "성까지 붙여서 다시 입력해 주세요. 아무도 추가하지 않았어요.")
     return hits[0] if hits else (name if name in positions else None)
+
+
+MERC_FIELDS = {"포지션": "merc_pos", "점수": "merc_score"}
+
+
+def parse_merc_delete(tokens: list[str]) -> tuple[list[str], list[str]] | None:
+    """'포지션삭제'·'점수삭제'(띄어 써도 됨)가 있으면 (지울 항목, 이름 목록(빈 목록 = 전체)), 없으면 None."""
+    rest, kinds, i = [], [], 0
+    while i < len(tokens):
+        word = next((w for w in MERC_FIELDS if tokens[i] == w + "삭제" or tokens[i:i + 2] == [w, "삭제"]), None)
+        if word:
+            kinds.append(word)
+            i += 1 if tokens[i] == word + "삭제" else 2
+        else:
+            rest.append(tokens[i])
+            i += 1
+    if any(t in ("포지션", "점수", "삭제") for t in rest):  # 명령 일부가 용병 이름으로 추가되지 않게 막는다
+        raise PollError(f"아무것도 바꾸지 않았어요.\n{MERC_USAGE}\n용병을 명단에서 빼려면: 불참 [이름]")
+    if not kinds:
+        return None
+    names, positions, scores = parse_mercenary_tokens(rest)
+    if positions or scores:
+        raise PollError(f"설정과 삭제는 따로 입력해 주세요. 아무것도 바꾸지 않았어요.\n{MERC_USAGE}")
+    return list(dict.fromkeys(kinds)), names
+
+
+def delete_merc_fields(room: str, kinds: list[str], names: list[str]) -> tuple[dict, dict, list[str]]:
+    """가장 최근 투표의 용병 포지션·점수를 지운다 (이름이 없으면 전체, 참석 명단은 그대로).
+    (투표, {항목: 지운 이름들}, 지울 게 없던 이름)"""
+    polls = load_polls()
+    lst = polls.get(room) or []
+    if not lst:
+        raise PollError(NO_POLL, 404)
+    poll = lst[-1]
+    deleted, had = {}, set()
+    for kind in kinds:
+        saved = poll.get(MERC_FIELDS[kind]) or {}
+        gone = [n for n in (names or saved) if n in saved]
+        had |= set(gone)
+        if gone:
+            deleted[kind] = gone
+            poll[MERC_FIELDS[kind]] = {n: v for n, v in saved.items() if n not in gone}
+    if deleted:
+        _save(POLLS_FILE, polls)
+    return poll, deleted, [n for n in names if n not in had]
+
+
+REST_GAMES = 8  # 한 번에 하는 경기 수 (스쿼드 team_maker 의 NUM_GAMES)
+REST_USAGE = ("사용법: 휴식 [경기] [이름1] (이름2) …\n"
+              "예) 휴식 2경기 김기항 / 휴식 2,3,4경기 김기항 / 휴식 2~4경기 김기항\n"
+              "사람마다 다르게: 휴식 2경기 김기항 3경기 이성학\n"
+              f"경기는 1~{REST_GAMES}. 지정한 경기는 꼭 쉬고, 남은 휴식은 평소처럼 자동으로 정해요.\n"
+              "휴식 — 지정 조회 / 휴식삭제 (이름) — 생략 = 전체")
+
+
+def parse_rest_args(args: list[str]) -> dict[str, list[int]]:
+    """['2,3,4경기', '김기항'] → {'김기항': [2, 3, 4]}. '2~4경기', '2 3 4경기', '2경기 3경기' 도 된다.
+    사람마다 따로 쓸 수 있다: '2경기 김기항 3경기 이성학' → 김기항 2경기, 이성학 3경기
+    (경기 → 이름 묶음이 끝나고 다시 경기가 나오면 새 묶음. '김기항 2경기 이성학 3경기' 순서도 된다)."""
+    groups, games, names = [], set(), []
+    names_after_games = False  # 이 묶음이 '경기 → 이름' 순서인지 ('이름 → 경기' 순서면 False)
+
+    def close():
+        if not games or not names:
+            raise PollError(f"경기와 이름을 짝지어 써 주세요.\n{REST_USAGE}")
+        if len(games) == REST_GAMES:
+            raise PollError("모든 경기를 쉬게 할 수는 없어요. 안 오는 사람이면 '불참 [이름]'을 써 주세요.")
+        groups.append((sorted(games), list(names)))
+
+    for tok in args:
+        body = tok[:-2] if tok.endswith("경기") else tok
+        if body == "":
+            continue
+        if re.fullmatch(r"[\d,~\-]+", body):
+            if games and names and names_after_games:  # 앞 묶음(경기 → 이름)이 끝났다 → 새 사람의 경기
+                close()
+                games, names = set(), []
+            for part in filter(None, body.split(",")):
+                m = re.fullmatch(r"(\d+)(?:[~\-](\d+))?", part)
+                if not m:
+                    raise PollError(f"경기 번호를 알 수 없어요: {tok}\n{REST_USAGE}")
+                lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+                if not 1 <= lo <= hi <= REST_GAMES:
+                    raise PollError(f"경기는 1~{REST_GAMES}경기로 입력해 주세요: {tok}")
+                games.update(range(lo, hi + 1))
+        else:
+            if not valid_player_name(tok):
+                raise PollError(f"이름 형식이 맞지 않아요: {tok}\n{REST_USAGE}")
+            if games and names and not names_after_games:  # '김기항 2경기 이성학 3경기' 처럼 이름이 먼저 온 묶음
+                close()
+                games, names = set(), []
+            if not names:
+                names_after_games = bool(games)
+            names.append(tok)
+    if not games and not names:
+        raise PollError(REST_USAGE)
+    close()
+    plan = {}
+    for gs, ns in groups:
+        for n in ns:
+            if n in plan:
+                raise PollError(f"{n} 님이 두 번 들어 있어요. 한 사람의 경기는 한 번에 써 주세요. 예) 휴식 2,3경기 {n}")
+            plan[n] = gs
+    return plan
+
+
+def rest_list_text(poll: dict) -> str:
+    rest = poll.get("rest") or {}
+    if not rest:
+        return f"💤 '{poll['title']}' 휴식 지정이 없어요.\n{REST_USAGE}"
+    att = set(poll["attend"].values())
+    lines = [f"💤 '{poll['title']}' 휴식 지정"]
+    for n, games in rest.items():
+        lines.append(f"• {n}: {', '.join(map(str, games))}경기" + ("" if n in att else " (아직 참석 아님)"))
+    return "\n".join(lines)
+
+
+def set_rests(room: str, names: list[str], plan: dict | None) -> tuple[dict, dict, list[str]]:
+    """가장 최근 투표의 휴식 지정을 바꾼다. plan={이름: [경기]}, plan=None 이면 삭제 (names 가 비면 전체).
+    (투표, {이름: (이전, 이후)}, 지정이 없던 이름)"""
+    polls = load_polls()
+    lst = polls.get(room) or []
+    if not lst:
+        raise PollError(NO_POLL, 404)
+    poll = lst[-1]
+    rest = dict(poll.get("rest") or {})
+    changed, missing = {}, []
+    for n in (names or list(rest)) if plan is None else names:
+        old = rest.get(n)
+        games = None if plan is None else plan[n]
+        if games is None:
+            if old is None:
+                missing.append(n)
+                continue
+            del rest[n]
+        elif old == games:
+            continue
+        else:
+            rest[n] = games
+        changed[n] = (old, games)
+    if changed:
+        poll["rest"] = rest
+        _save(POLLS_FILE, polls)
+    return poll, changed, missing
+
+
+def score_text(names: list[str], poll: dict | None) -> str:
+    """점수 조회. 이름이 없으면 등록 선수 전체 + 최근 투표의 용병. 이번 투표 점수를 정했으면 함께 보여 준다."""
+    pull_squad()
+    gm = _load_squad_module("grades.py")
+    reg = gm.PLAYER_ABILITIES
+    over = (poll or {}).get("merc_score") or {}
+    att = list((poll or {}).get("attend", {}).values())
+    default = gm.player_score("\u0000용병")  # 미등록 선수 기본 점수 (모든 항목 B)
+
+    def full_of(n):
+        hits = [r for r in reg if r == n] or [r for r in reg if r.endswith(n)]
+        return hits[0] if len(hits) == 1 else None
+
+    over_full = {}  # 등록 선수 이름 → (명령에 쓴 이름, 이번 투표 점수)
+    for n, v in over.items():
+        f = full_of(n)
+        if f:
+            over_full[f] = (n, v)
+
+    def line(n, base):
+        if n in over_full:
+            return f"{n} {over_full[n][1]}점 (이번 투표, 원래 {base}점)"
+        return f"{n} {base}점" + (" (선출)" if gm.is_seonchul(n) else "")
+
+    title = f"'{poll['title']}'" if poll else "이번 투표"
+    mercs = [n for n in att if not full_of(n)]
+    if not names:
+        order = sorted(reg, key=lambda n: (-gm.player_score(n), n))
+        out = [f"📊 점수 (등록 {len(order)}명, 높은 순)"]
+        out += [f"{i}. {line(n, gm.player_score(n))}" for i, n in enumerate(order, 1)]
+        if mercs:
+            out.append(f"\n🧢 {title} 용병")
+            out += [f"• {n} {over[n]}점 (이번 투표)" if n in over else f"• {n} {default}점 (기본)" for n in mercs]
+        out.append("\n등록 선수 점수는 6개 항목 A4·B3·C2·D1 합계예요.")
+        return "\n".join(out)
+    out = []
+    for n in names:
+        f = full_of(n)
+        if f:
+            ab = reg.get(f, {})
+            detail = "선출 고정" if gm.is_seonchul(f) else " · ".join(f"{k}{ab.get(k, 'B')}" for k in gm.ABILITY_KEYS)
+            who = f if f == n else f"{f} ({n})"
+            out.append(f"📊 {line(f, gm.player_score(f)).replace(f, who, 1)}\n   {detail}")
+        elif n in over:
+            out.append(f"🧢 {n} {over[n]}점 ({title} 용병 점수)")
+        elif n in att:
+            out.append(f"🧢 {n} {default}점 ({title} 용병, 기본 점수)")
+        else:
+            hits = [r for r in reg if r.endswith(n)]
+            if len(hits) > 1:
+                out.append(f"❓ {n}: 여러 명과 겹쳐요 ({', '.join(hits)}). 성까지 써 주세요.")
+            else:
+                out.append(f"❓ {n}: 등록 선수도 {title} 용병도 아니에요. (용병이면 기본 {default}점)")
+    return "\n".join(out)
+
+
+def set_merc_scores(room: str, poll_id: str, scores: dict) -> tuple[dict, dict]:
+    """이 투표에서만 쓰는 점수를 저장한다 (등급 파일은 그대로). (투표, 실제로 바뀐 점수)."""
+    polls = load_polls()
+    poll = next(p for p in polls[room] if p.get("id") == poll_id)
+    saved = poll.get("merc_score") or {}
+    changed = {n: v for n, v in scores.items() if saved.get(n) != v}
+    if changed:
+        poll["merc_score"] = {**saved, **changed}
+        _save(POLLS_FILE, polls)
+    return poll, changed
 
 
 def set_merc_positions(room: str, poll_id: str, positions: dict) -> tuple[dict, dict]:
@@ -1479,10 +1712,27 @@ def make_squad(room: str) -> str:
     return "\n\n".join(parts)
 
 
+def poll_extra(poll: dict) -> dict:
+    """팀을 짤 때 쓰는 이번 투표만의 값 (용병 포지션·점수, 휴식 지정)."""
+    return {k: poll.get(k) or {} for k in ("merc_pos", "merc_score", "rest")}
+
+
+def _match_attendee(name: str, players: list[str], resolve) -> str | None:
+    """명령에 쓴 이름을 팀짜기에 쓰는 이름으로 ('기항' → '김기항'). 없거나 여러 명과 겹치면 None."""
+    try:
+        full = resolve(name, players)
+    except Exception:
+        return None
+    return full if full in players else None
+
+
 def build_squad_html(members: list[str], game_mode: str = "auto", seven: bool = False,
-                     positions: dict | None = None) -> None:
+                     extra: dict | None = None) -> list[str]:
     """weekenders-futsal 레포의 export_html.generate_html 로 index.html 생성.
-    positions: 이번 투표에만 쓰는 용병 포지션 {이름: [1순위, 2순위]} (파일에는 저장하지 않는다)."""
+    extra: 이번 투표에만 쓰는 값 (poll_extra). 파일에는 저장하지 않는다.
+    적용하지 못한 휴식·점수 지정 안내 목록을 돌려준다."""
+    extra = extra or {}
+    positions = extra.get("merc_pos")
     import importlib.util
 
     export_path = SQUAD_REPO / "export_html.py"
@@ -1500,6 +1750,22 @@ def build_squad_html(members: list[str], game_mode: str = "auto", seven: bool = 
         table = sys.modules["positions"].PLAYER_POSITIONS
         for n, pos in positions.items():
             table.setdefault(n, tuple(pos))
+    tm = sys.modules["team_maker"]
+    warns = []
+    scores, rests = extra.get("merc_score") or {}, extra.get("rest") or {}
+    if (scores or rests) and not hasattr(tm, "FORCED_REST"):
+        warns.append("스쿼드 코드가 휴식·점수 지정을 아직 지원하지 않아요")
+    elif scores or rests:
+        players = tm.resolve_names(members)  # 팀짜기에 실제로 쓰는 이름 (민규 → 김민규)
+        tm.SCORE_OVERRIDE.clear(); tm.FORCED_REST.clear(); tm.REST_WARNINGS.clear()
+        for n, v in scores.items():
+            full = _match_attendee(n, players, tm.resolve_name)
+            if full:
+                tm.SCORE_OVERRIDE[full] = v
+        for n, games in rests.items():
+            full = _match_attendee(n, players, tm.resolve_name)
+            if full:
+                tm.FORCED_REST[full] = set(games)
     # save_members=True: 투표 인원(보정된 이름)을 weekenders-futsal 의 members.py 에도 저장
     mod.SEVEN_V_SEVEN = seven  # 조남: 14명 자체를 7:7(벤치 0)로 짠다
     # 팀 배정은 난수로 섞으므로, 인원·모드·7:7 여부로 시드를 고정해 같은 조건이면 팀이 바뀌지 않게 한다
@@ -1507,6 +1773,7 @@ def build_squad_html(members: list[str], game_mode: str = "auto", seven: bool = 
     seed_src = f"{','.join(sorted(members))}|{game_mode}|{seven}"
     random.seed(int(hashlib.md5(seed_src.encode("utf-8")).hexdigest()[:8], 16))
     mod.generate_html(players=members, game_mode=game_mode, open_browser=False, save_members=True)
+    return warns + list(getattr(tm, "REST_WARNINGS", []))
 
 
 def push_squad(commit_msg: str) -> bool:
@@ -1700,11 +1967,11 @@ class _ShortHanded(Exception):
 
 
 def _build_and_publish_locked(title: str, members: list[str], game_mode: str, seven: bool,
-                              poll_id: str | None, positions: dict | None,
-                              commit_msg: str | None = None) -> tuple[bool, bool]:
-    """팀을 짜서 push 하고 페이지에 올린다. (push 성공, 페이지 성공). SQUAD_LOCK 안에서 호출.
+                              poll_id: str | None, extra: dict | None,
+                              commit_msg: str | None = None) -> tuple[bool, bool, list[str]]:
+    """팀을 짜서 push 하고 페이지에 올린다. (push 성공, 페이지 성공, 적용 못 한 지정 안내). SQUAD_LOCK 안에서 호출.
     페이지가 실제로 바뀐 뒤에만 어느 투표의 팀인지 기록한다."""
-    build_squad_html(members, game_mode, seven, positions)
+    warns = build_squad_html(members, game_mode, seven, extra)
     st = _load(SQUAD_STATE_FILE)
     swapped = bool(st.get("swapped")) and poll_id is not None and st.get("poll_id") == poll_id
     if swapped:  # 같은 투표의 팀을 다시 짜도 '색변경' 은 유지한다
@@ -1722,12 +1989,17 @@ def _build_and_publish_locked(title: str, members: list[str], game_mode: str, se
     if ok:
         _save(SQUAD_STATE_FILE, {"title": title, "poll_id": poll_id, "swapped": swapped,
                                  "at": now_kst().isoformat()})
-    return pushed, ok
+    return pushed, ok, warns
+
+
+def rest_warning_text(title: str, warns: list[str]) -> str:
+    return (f"ℹ️ '{title}' 휴식 지정 중 적용하지 못한 게 있어요 (팀은 짰어요)\n"
+            + "\n".join(f"• {w}" for w in warns) + "\n'휴식'으로 지정을 확인할 수 있어요.")
 
 
 def _squad_job(title: str, members: list[str], game_mode: str, seven: bool = False, reset_members: bool = False,
-               notify: str | None = None, poll_id: str | None = None, positions: dict | None = None) -> None:
-    fail = None
+               notify: str | None = None, poll_id: str | None = None, extra: dict | None = None) -> None:
+    fail, warns = None, []
     with SQUAD_LOCK:
         try:
             pull_squad()
@@ -1740,7 +2012,7 @@ def _squad_job(title: str, members: list[str], game_mode: str, seven: bool = Fal
             if len(members) < MIN_TEAM_PLAYERS:  # 인원이 모자라면 팀을 짜지 않고 안내만
                 print(f"팀짜기 {title}: 참석자 {len(members)}명이라 건너뜀")
                 raise _ShortHanded()
-            pushed, ok = _build_and_publish_locked(title, members, game_mode, seven, poll_id, positions)
+            pushed, ok, warns = _build_and_publish_locked(title, members, game_mode, seven, poll_id, extra)
             print(f"팀짜기 {title}: {'완료' if ok else '실패'}" + ("" if pushed else " (GitHub push 실패)"))
             if not ok:
                 fail = "스쿼드 페이지를 갱신하지 못했어요"
@@ -1752,6 +2024,8 @@ def _squad_job(title: str, members: list[str], game_mode: str, seven: bool = Fal
             else:
                 print(f"팀짜기 {title} 오류:", repr(e))
                 fail = f"오류가 났어요 ({type(e).__name__})"
+    if warns and fail != "short":
+        notify_room_sync(notify, rest_warning_text(title, warns))
     if fail == "short":
         need = 10 if game_mode == "self" else MIN_TEAM_PLAYERS
         if len(members) < need:
@@ -1770,7 +2044,7 @@ def start_squad(poll: dict, game_mode: str = "auto", reset_members: bool = False
     members = list(poll["attend"].values())
     seven = poll.get("place") == "조남"  # 조남 장소면 7:7
     threading.Thread(target=_squad_job, args=(poll["title"], members, game_mode, seven, reset_members,
-                                              _notify_target(poll), poll.get("id"), poll.get("merc_pos")),
+                                              _notify_target(poll), poll.get("id"), poll_extra(poll)),
                      daemon=True).start()
 
 
@@ -1928,7 +2202,13 @@ def read_squad_teams() -> str:
     built = _built_poll(state, players)
     title = built["title"] if built else state.get("title")
     try:
-        score = _load_squad_module("grades.py").player_score
+        base = _load_squad_module("grades.py").player_score
+        override = {}  # 이번 투표 점수 (명령에 쓴 이름 → 페이지 이름)
+        for n, v in ((built or {}).get("merc_score") or {}).items():
+            hits = [p for p in players if p == n] or [p for p in players if p.endswith(n)]
+            if len(hits) == 1:
+                override[hits[0]] = v
+        score = lambda n: override.get(n, base(n))
     except Exception as e:  # 점수를 못 읽어도 팀은 보여 준다
         print("팀 점수 읽기 실패:", repr(e))
         score = None
@@ -2086,7 +2366,7 @@ def _fixed_job(poll: dict, kind: str, names: list[str], actor: str, notify: str 
     msg = f"고정 조건 변경: {FIXED_WORDS[kind]} {' '.join(names)}".strip()
     path = SQUAD_REPO / "members.py"
     adding = kind in ("same", "diff")
-    note, saved = None, False
+    note, saved, warns = None, False, []
     with SQUAD_LOCK:
         before = head = None
         try:
@@ -2105,8 +2385,8 @@ def _fixed_job(poll: dict, kind: str, names: list[str], actor: str, notify: str 
                 if not adding:  # 지우는 명령은 팀짜기와 상관없이 먼저 저장한다
                     saved = True
                     push_squad(msg)
-                pushed, ok = _build_and_publish_locked(title, members, "auto", seven, poll.get("id"),
-                                                       poll.get("merc_pos"), msg if adding else None)
+                pushed, ok, warns = _build_and_publish_locked(title, members, "auto", seven, poll.get("id"),
+                                                              poll_extra(poll), msg if adding else None)
                 saved = True
                 print(f"고정 팀짜기 {title}: {'완료' if ok else '실패'}" + ("" if pushed else " (GitHub push 실패)"))
                 if not ok:
@@ -2138,6 +2418,8 @@ def _fixed_job(poll: dict, kind: str, names: list[str], actor: str, notify: str 
             print("고정 이력 기록 오류:", repr(e))
     if note:
         notify_room_sync(notify, note)
+    if warns:
+        notify_room_sync(notify, rest_warning_text(title, warns))
 
 
 def _clear_fixed_job(title: str, notify: str | None = None) -> None:
@@ -2199,7 +2481,7 @@ def _poll_summary_base(p: dict) -> str:
     ])
 
 
-COMMANDS = {"도움말", "이름", "투표", "참석", "불참", "멤버", "스쿼드", "명단", "포지션", "등급", "신규", "장소", "날짜", "투표종료", "투표완료", "투표조회", "투표삭제", "용병", "팀짜기", "팀다시짜기", "시간", "연결", "선출", "같은팀", "다른팀", "팀삭제", "교체", "방키", "미응답", "휴면", "취준", "학생", "이력", "정기", "명단삭제", "등급시트", "회비", "지각", "노쇼", "이자", "지출", "회비시트", "지각시트", "노쇼시트", "이자시트", "지출시트", "지각삭제", "노쇼삭제", "이자삭제", "지출삭제", "결산시트", "마감", "멘션확인", "팀조회", "색변경"}
+COMMANDS = {"도움말", "이름", "투표", "참석", "불참", "멤버", "스쿼드", "명단", "포지션", "등급", "신규", "장소", "날짜", "투표종료", "투표완료", "투표조회", "투표삭제", "용병", "팀짜기", "팀다시짜기", "시간", "연결", "선출", "같은팀", "다른팀", "팀삭제", "교체", "방키", "미응답", "휴면", "취준", "학생", "이력", "정기", "명단삭제", "등급시트", "회비", "지각", "노쇼", "이자", "지출", "회비시트", "지각시트", "노쇼시트", "이자시트", "지출시트", "지각삭제", "노쇼삭제", "이자삭제", "지출삭제", "결산시트", "마감", "멘션확인", "팀조회", "색변경", "휴식", "휴식삭제", "점수"}
 ALIASES = {"투표완료": "투표종료"}  # 마감 전에 투표를 끝내는 말 두 가지 모두 같은 명령
 
 
@@ -2268,11 +2550,11 @@ def room_key_names(room: str) -> dict:
 
 # 투표 상태를 바꾸거나 보는 명령은 방과 상관없이 '진행중인 투표'를 기준으로 한다
 POLL_SCOPED = {"마감", "참석", "불참", "투표종료", "투표삭제", "투표조회", "이력", "멤버", "장소", "날짜", "교체", "용병",
-               "팀짜기", "팀다시짜기", "시간", "같은팀", "다른팀", "팀삭제", "미응답"}
+               "팀짜기", "팀다시짜기", "시간", "같은팀", "다른팀", "팀삭제", "미응답", "휴식", "휴식삭제", "점수"}
 
 
 # 마감 뒤에도 다음 투표가 생기기 전까지는 가장 최근 투표를 대상으로 하는 명령
-LATEST_SCOPED = {"참석", "불참", "멤버", "이력", "용병", "마감"}
+LATEST_SCOPED = {"참석", "불참", "멤버", "이력", "용병", "마감", "휴식", "휴식삭제", "점수"}
 
 
 def latest_poll_room() -> str | None:
@@ -2934,6 +3216,52 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
             return "수정할 항목은 장소 / 날짜 / 멤버 중 하나예요.", []
         return f"{poll['no']}번 투표를 수정했어요.\n{poll_summary(poll)}", []
 
+    if cmd in ("휴식", "휴식삭제"):  # 휴식 2,3경기 김기항 → 그 경기에 꼭 쉬기 (이번 투표만, 남은 휴식은 자동)
+        if cmd == "휴식" and args[:1] == ["삭제"]:
+            cmd, args = "휴식삭제", args[1:]
+        lst = load_polls().get(room) or []
+        if not lst:
+            raise PollError(NO_POLL, 404)
+        if cmd == "휴식" and not args:
+            return rest_list_text(lst[-1]), []
+        if cmd == "휴식삭제":
+            bad = [n for n in args if not valid_player_name(n)]
+            if bad:
+                return f"이름 형식이 맞지 않아요: {', '.join(bad)}\n{REST_USAGE}", []
+            poll, changed, missing = set_rests(room, args, None)
+        else:
+            plan = parse_rest_args(args)  # {이름: [경기]} 사람마다 경기가 다를 수 있다
+            poll, changed, missing = set_rests(room, list(plan), plan)
+        att = set(poll["attend"].values())
+        lines = []
+        for n, (old, new) in changed.items():
+            if new is None:
+                lines.append(f"🗑️ {n} 휴식 지정을 지웠어요 ({', '.join(map(str, old))}경기)")
+                add_history(poll, _actor_name(user_key), "휴식삭제", f"휴식 지정 삭제: {n}", now)
+            else:
+                was = f" (전에는 {', '.join(map(str, old))}경기)" if old else ""
+                lines.append(f"💤 {n} → {', '.join(map(str, new))}경기 휴식{was}"
+                             + ("" if n in att else " · 아직 참석자가 아니라 참석하면 적용돼요"))
+                add_history(poll, _actor_name(user_key), "휴식", f"휴식 지정: {n} {', '.join(map(str, new))}경기", now)
+        if missing:
+            lines.append(f"휴식 지정이 없어요: {', '.join(missing)}")
+        if not changed:
+            lines.append("바뀐 내용이 없어요." if not missing else "")
+            return "\n".join(l for l in lines if l), []
+        if any(n in att for n in changed) and is_closed(poll, now):
+            start_squad(poll, "auto")
+            lines.append("⚽ 팀을 다시 짜는 중이에요. 잠시 후 스쿼드 페이지에 반영되고, 못 지킨 지정은 이 방에 알려드려요.")
+        elif not is_closed(poll, now):
+            lines.append("ℹ️ 마감 후 팀을 짤 때 적용돼요. 남은 휴식은 평소처럼 자동으로 정해요.")
+        return "\n".join(lines), []
+
+    if cmd == "점수":  # 점수 → 등록 선수 전체 + 이번 용병 / 점수 이성학 → 그 사람 (용병 포함)
+        lst = load_polls().get(room) or []
+        bad = [n for n in args if not valid_player_name(n)]
+        if bad:
+            return f"이름 형식이 맞지 않아요: {', '.join(bad)}\n사용법: 점수 (이름1) (이름2) …", []
+        return score_text(args, lst[-1] if lst else None), []
+
     if cmd == "용병":
         try:  # 띄어쓰기가 있는 닉네임은 따옴표로 묶는다: 용병 261017 "홍 길동" 김철수
             tokens = shlex.split(" ".join(args))
@@ -2941,16 +3269,42 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
             return "따옴표가 짝이 맞지 않아요. 예) 용병 261017 \"홍 길동\" 김철수", []
         if not tokens:
             return MERC_USAGE, []
-        names, positions = parse_mercenary_tokens(tokens)
+        target = parse_merc_delete(tokens)
+        if target is not None:  # 용병 홍길동 포지션삭제·점수삭제 → 그 값만 지운다 (참석은 그대로)
+            kinds, targets = target
+            poll, deleted, missing = delete_merc_fields(room, kinds, targets)
+            what = "·".join(kinds)
+            lines = []
+            for kind, gone in deleted.items():
+                text = ", ".join(gone)
+                lines.append(f"🗑️ 용병 {kind}{'을' if kind == '포지션' else '를'} 지웠어요: {text} (참석은 그대로)")
+                add_history(poll, _actor_name(user_key), cmd, f"용병 {kind} 삭제: {text}", now)
+            if missing:
+                lines.append(f"정해진 {what}가 없어요: {', '.join(missing)}")
+            if not lines:
+                lines.append(f"이번 투표에 정해진 용병 {what}가 없어요.")
+            if not deleted:
+                return "\n".join(lines), []
+            # 참석하지 않는 사람의 값만 지웠으면 팀은 그대로라 다시 짜지 않는다
+            regen = any(n in poll["attend"].values() for gone in deleted.values() for n in gone)
+            if not regen and is_closed(poll, now):
+                return "\n".join(lines), []
+            return _regen_or_card(poll, now, "\n".join(lines), regen)
+        names, positions, scores = parse_mercenary_tokens(tokens)
         registered = {}  # 입력한 이름 → 등록된 선수 이름. 정식 선수는 '포지션' 명령으로만 바꾼다
-        if positions:
+        if positions or scores:
             abilities = set(_load_squad_module("grades.py").PLAYER_ABILITIES)
             table = set(_load_squad_module("positions.py").PLAYER_POSITIONS)
-            found = {n: registered_player(n, abilities, table) for n in positions}
+            found = {n: registered_player(n, abilities, table) for n in {**positions, **scores}}
             registered = {n: full for n, full in found.items() if full}
+        if scores:  # 등록 선수는 정식 이름으로 다룬다 ('기항 30점' → 김기항이 두 번 참석하지 않게)
+            names = list(dict.fromkeys(registered.get(n, n) if n in scores else n for n in names))
+            scores = {registered.get(n, n): v for n, v in scores.items()}
+            registered.update({full: full for full in registered.values()})
         poll, added, skipped = add_mercenaries(room, None, names, now)  # 항상 가장 최근 투표에 추가
         poll, changed = set_merc_positions(room, poll["id"],
                                            {n: v for n, v in positions.items() if n not in registered})
+        poll, score_changed = set_merc_scores(room, poll["id"], scores)  # 점수는 등록 선수도 이번 투표만 바꿀 수 있다
         lines = []
         if added:
             lines.append(f"용병 {', '.join(added)}님을 '{poll['title']}' 참석자에 추가했어요.")
@@ -2958,7 +3312,17 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
             text = ", ".join(f"{n} {'/'.join(v)}" for n, v in changed.items())
             lines.append(f"📍 용병 포지션: {text} (이번 투표에만 적용)")
             add_history(poll, _actor_name(user_key), cmd, f"용병 포지션: {text}", now)
-        already = [n for n in skipped if n not in changed]
+        if score_changed:
+            gm = _load_squad_module("grades.py")
+            def one(n, v):
+                full = registered.get(n)
+                if not full:
+                    return f"{n} {v}점"
+                return f"{n} {v}점 (원래 {gm.player_score(full)}점" + ("" if full == n else f", {full} 님으로 처리") + ")"
+            text = ", ".join(one(n, v) for n, v in score_changed.items())
+            lines.append(f"📊 이번 투표 점수: {text}")
+            add_history(poll, _actor_name(user_key), cmd, f"점수: {', '.join(f'{n} {v}점' for n, v in score_changed.items())}", now)
+        already = [n for n in skipped if n not in changed and n not in score_changed]
         if already:
             lines.append(f"이미 명단에 있어요: {', '.join(already)}")
         for n in positions:
@@ -2966,7 +3330,9 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
                 full = registered[n]
                 who = f"{n} 님은 등록된 선수예요." if full == n else f"{n} 님은 팀을 짤 때 등록된 선수 {full} 님으로 처리돼요."
                 lines.append(f"{who} 포지션은 '포지션 {full} {'/'.join(positions[n])}'로 바꿔 주세요.")
-        return _regen_or_card(poll, now, "\n".join(lines), bool(added or changed))
+        if not lines:
+            lines.append("바뀐 내용이 없어요.")
+        return _regen_or_card(poll, now, "\n".join(lines), bool(added or changed or score_changed))
 
     if cmd == "투표종료":
         no = _parse_no(args[0]) if args else None
