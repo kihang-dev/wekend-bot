@@ -128,10 +128,10 @@ HELP_TEXT = """📖 위켄봇 사용법
 • 휴면·취준·학생 [이름1] (이름2) …
 • 휴면 / 취준 / 학생 — 목록
 
-💰 회비 — 월 생략 = 이번 달
+💰 회비 — 월 생략 = 이번 달, 다른 해는 2026-12
 • 회비 [이름] (월) / 회비 완납 (월) / 회비 미납 (월)
 
-📒 결산 기록 — 날짜: 11/2 또는 2026-11-02
+📒 결산 기록 — 날짜: 11/2(올해) 또는 2026-11-02
 • 지각·노쇼 [이름] [금액] [날짜]
 • 이자 [금액] [날짜]
 • 지출 [항목] [금액] [날짜] (비고)
@@ -1215,12 +1215,27 @@ def _pop_date(args: list[str], now: datetime) -> tuple[str, list[str]]:
     raise ValueError("날짜를 입력해 주세요 (예: 11/2 또는 2026-11-02).")
 
 
+def _parse_dues_month(args: list[str], now: datetime) -> tuple[int, int]:
+    """회비 월 인자 → (연도, 월). 생략 = 이번 달, '12'·'12월' = 올해, '2026-12' = 그 해."""
+    if not args:
+        return now.year, now.month
+    m = re.fullmatch(r"(?:(\d{4})[-./])?(\d{1,2})월?", args[0])
+    if not m or len(args) > 1:  # 알 수 없는 글자를 이번 달로 처리하면 엉뚱한 달에 납부된다
+        raise ValueError(f"월을 알 수 없어요: {' '.join(args)}\n예) 11 / 2026-12 (생략 = 이번 달)")
+    year, month = int(m.group(1) or now.year), int(m.group(2))
+    if not 1 <= month <= 12:
+        raise ValueError("월은 1~12 사이로 입력해 주세요.")
+    return year, month
+
+
 def ledger_command(cmd: str, args: list[str], now: datetime) -> str:
-    """2026년 결산 시트 명령 (관리자 전용). 잘못된 입력은 ValueError 로 안내 문구를 던진다."""
+    """결산 시트 명령 (관리자 전용). 날짜의 연도에 맞는 탭을 쓴다. 잘못된 입력은 ValueError 로 안내 문구를 던진다."""
     import sheet_sync as ss
-    today = now.strftime("%Y-%m-%d")
+    day, year = now.strftime("%Y-%m-%d"), now.year
     if cmd in ("지각", "노쇼", "이자", "지출"):  # 날짜는 필수
-        today, args = _pop_date(args, now)
+        day, args = _pop_date(args, now)
+        year = int(day[:4])
+    where = f"({day}, {year}년 결산 시트 반영)"
 
     def amount_of(tok: str) -> int:
         t = tok.replace(",", "")
@@ -1230,45 +1245,40 @@ def ledger_command(cmd: str, args: list[str], now: datetime) -> str:
 
     if cmd == "회비":
         if args and args[0] == "미납":
-            month = int(args[1]) if len(args) > 1 and args[1].isdigit() else now.month
-            if not 1 <= month <= 12:
-                raise ValueError("월은 1~12 사이로 입력해 주세요.")
-            unpaid = ss.ledger_unpaid(month)
+            year, month = _parse_dues_month(args[1:], now)
+            label = f"{month}월" if year == now.year else f"{year}년 {month}월"
+            unpaid = ss.ledger_unpaid(month, year)
             if not unpaid:
-                return f"✅ {month}월 회비 미납자가 없어요."
-            return f"📋 {month}월 회비 미납 {len(unpaid)}명: " + ", ".join(unpaid)
+                return f"✅ {label} 회비 미납자가 없어요."
+            return f"📋 {label} 회비 미납 {len(unpaid)}명: " + ", ".join(unpaid)
         if args and args[0] == "완납":
-            month = int(args[1]) if len(args) > 1 and args[1].isdigit() else now.month
-            if not 1 <= month <= 12:
-                raise ValueError("월은 1~12 사이로 입력해 주세요.")
-            return ss.ledger_pay_all(month)
+            year, month = _parse_dues_month(args[1:], now)
+            return ss.ledger_pay_all(month, year)
         if not args:
             raise ValueError("사용법: 회비 이름 [월]  (예: 회비 김기항 11, 월 생략 시 이번 달)")
-        month = int(args[1]) if len(args) > 1 and args[1].isdigit() else now.month
-        if not 1 <= month <= 12:
-            raise ValueError("월은 1~12 사이로 입력해 주세요.")
-        return ss.ledger_pay_dues(args[0], month)
+        year, month = _parse_dues_month(args[1:], now)
+        return ss.ledger_pay_dues(args[0], month, year)
     if cmd in ("지각", "노쇼"):
         if len(args) < 2:
             raise ValueError(f"사용법: {cmd} 이름 금액 날짜  (예: {cmd} 김기항 5000 11/2)")
         name, amt = args[0], amount_of(args[1])
-        if name not in ss.ledger_members():
+        if name not in ss.ledger_members(year):
             raise ValueError(f"결산 명단에 없는 이름이에요: {name}")
-        ss.ledger_add(cmd, [today, name, amt])
-        return f"✅ {cmd} {name} {amt:,}원 추가 (오늘 {today}, 결산 시트 반영)"
+        ss.ledger_add(cmd, [day, name, amt], year)
+        return f"✅ {cmd} {name} {amt:,}원 추가 {where}"
     if cmd == "이자":
         if not args:
             raise ValueError("사용법: 이자 금액 날짜  (예: 이자 100 11/2)")
         amt = amount_of(args[0])
-        ss.ledger_add("이자", [today, "정기이자", amt])
-        return f"✅ 정기이자 {amt:,}원 추가 (오늘 {today}, 결산 시트 반영)"
+        ss.ledger_add("이자", [day, "정기이자", amt], year)
+        return f"✅ 정기이자 {amt:,}원 추가 {where}"
     if cmd == "지출":
         if len(args) < 2:
             raise ValueError("사용법: 지출 항목 금액 날짜 [비고]  (예: 지출 생수 3900 11/2 2L*6)")
         item, amt = args[0], amount_of(args[1])
         note = " ".join(args[2:])
-        ss.ledger_add("지출", [today, item, amt, note])
-        return f"✅ 지출 {item} {amt:,}원 추가 (오늘 {today}, 결산 시트 반영)"
+        ss.ledger_add("지출", [day, item, amt, note], year)
+        return f"✅ 지출 {item} {amt:,}원 추가 {where}"
     if cmd in ("지각삭제", "노쇼삭제", "이자삭제", "지출삭제"):
         kind = cmd[:-2]
         date_str, rest = _pop_date(args, now)
@@ -1305,18 +1315,50 @@ def ledger_image_text(cmd: str) -> str:
     return ""
 
 
+LEDGER_COMMANDS = {"회비", "지각", "노쇼", "이자", "지출", "지각삭제", "노쇼삭제", "이자삭제", "지출삭제",
+                   "결산시트", "회비시트", "지각시트", "노쇼시트", "이자시트", "지출시트"}
+
+
+def _remember_ledger_room(room: str | None) -> None:
+    """결산 명령을 마지막으로 쓴 방을 기록한다. 연도 전환 결과를 회원 방이 아니라 이 방에만 알린다."""
+    data = _load(SETTINGS_FILE)
+    if room and data.get("ledger_room") != room:
+        data["ledger_room"] = room
+        _save(SETTINGS_FILE, data)
+
+
+# 연도 전환 상태: 탭이 있는 걸 확인한 해 / 연속 실패 횟수 / 실패를 마지막으로 알린 날
+_ledger_roll = {"ok_year": None, "fails": 0, "told": None}
+
+
 def roll_ledger_year() -> None:
-    """1월 1일 오전 9시(KST) 이후, 새 해 결산 탭이 없으면 만든다 (이월금은 전년도 잔액)."""
+    """1월 1일 오전 9시(KST) 이후, 새 해 결산 탭이 없으면 만들고 결산 명령을 쓰던 방에 알린다.
+    실패는 두 번 연속일 때만 하루 한 번 알리고, 올해 탭을 이미 확인했으면 잠깐의 연결 오류는 알리지 않는다."""
     import sheet_sync as ss
+    now = now_kst()
+    made = False
+    try:
+        if now >= now.replace(month=1, day=1, hour=9, minute=0, second=0, microsecond=0):
+            made = ss.ensure_year_ledger(now.year)
+            _ledger_roll.update(ok_year=now.year, fails=0)
+    except Exception as e:
+        print("결산 연도 전환 오류:", repr(e))
+        _ledger_roll["fails"] += 1
+        if _ledger_roll["ok_year"] != now.year and _ledger_roll["fails"] >= 2 and _ledger_roll["told"] != now.date():
+            _ledger_roll["told"] = now.date()
+            why = str(e) if isinstance(e, ValueError) else type(e).__name__
+            notify_room_sync(_load(SETTINGS_FILE).get("ledger_room"),
+                             f"⚠️ '{now.year}년 결산' 탭을 확인하거나 만들지 못했어요. ({why})\n30분마다 다시 시도해요.")
+        return
+    if made:
+        print(f"{now.year}년 결산 탭 생성 (이월금 반영)")
+        notify_room_sync(_load(SETTINGS_FILE).get("ledger_room"),
+                         f"📒 '{now.year}년 결산' 탭을 만들었어요.\n이월금은 {now.year - 1}년 잔액과 연결돼 있어요.\n"
+                         f"{now.year - 1}년 기록은 날짜에 연도까지 쓰면 그 해 탭에 들어가요. 예) {now.year - 1}-12-30")
     try:
         ss.fix_ledger_totals()
     except Exception as e:
         print("계 수식 정리 실패:", repr(e))
-    now = now_kst()
-    if now < now.replace(month=1, day=1, hour=9, minute=0, second=0, microsecond=0):
-        return
-    if ss.ensure_year_ledger(now.year):
-        print(f"{now.year}년 결산 탭 생성 (이월금 반영)")
 
 
 async def ledger_year_loop(stop: asyncio.Event) -> None:
@@ -2702,6 +2744,8 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
             return "먼저 '@위켄봇 이름 [닉네임]'으로 이름을 등록해 주세요.", []
         if not is_admin(user_key):
             return "이 명령은 지정된 멤버만 쓸 수 있어요.", []
+    if cmd in LEDGER_COMMANDS:
+        _remember_ledger_room(origin or room)
 
     if cmd == "도움말":
         return HELP_TEXT, []
@@ -3046,7 +3090,7 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
             return GRADE_USAGE, []
         return set_player_grades(name, mode, changes), []
 
-    if cmd in ("회비", "지각", "노쇼", "이자", "지출", "지각삭제", "노쇼삭제", "이자삭제", "지출삭제"):  # 2026년 결산 시트 (관리자 전용)
+    if cmd in ("회비", "지각", "노쇼", "이자", "지출", "지각삭제", "노쇼삭제", "이자삭제", "지출삭제"):  # 결산 시트 (관리자 전용)
         try:
             return ledger_command(cmd, args, now or now_kst()), []
         except ValueError as e:

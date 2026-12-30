@@ -149,9 +149,10 @@ def export_grade_sheet_png(out_png):
     return out_png
 
 
-# ---- 2026년 결산 탭 (같은 스프레드시트 파일 안의 gid 탭) ----
+# ---- 연도별 결산 탭 (같은 스프레드시트 파일 안의 "YYYY년 결산" 탭) ----
 LEDGER_SHEET_ID = "1a1j-EgDG6JxeNez3RzfgF7DCnhc5cVBFMnDoRMYiyvk"
-LEDGER_GID = 164012503
+LEDGER_GID = 164012503   # 첫 결산 탭 (2026년)
+LEDGER_GID_YEAR = 2026
 DUES_AMOUNT = 5000
 # 블록: (계 라벨 열, 첫 열, 끝 열), 1부터 시작
 LEDGER_BLOCKS = {
@@ -194,15 +195,23 @@ def _ledger_spreadsheet():
     return gc.open_by_key(LEDGER_SHEET_ID)
 
 
-def _ledger_ws():
-    """올해(KST) 결산 탭을 쓴다. 아직 없으면 2026 탭(LEDGER_GID)을 쓴다."""
+def _this_year():
     from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone(timedelta(hours=9))).year
+
+
+def _ledger_ws(year=None):
+    """year(생략 = 올해, KST) 결산 탭. 없으면 다른 해 탭에 잘못 쓰지 않도록 ValueError 로 안내한다."""
     sh = _ledger_spreadsheet()
-    year = datetime.now(timezone(timedelta(hours=9))).year
+    this_year = _this_year()
+    year = year or this_year
     try:
         return sh.worksheet(f"{year}년 결산")
     except gspread.WorksheetNotFound:
-        return sh.get_worksheet_by_id(LEDGER_GID)
+        if year == LEDGER_GID_YEAR:  # 첫 탭은 이름이 달라도 gid 로 찾는다
+            return sh.get_worksheet_by_id(LEDGER_GID)
+        hint = " 1월 1일 오전 9시 이후에 자동으로 만들어져요." if year == this_year else ""
+        raise ValueError(f"'{year}년 결산' 탭이 아직 없어요.{hint}") from None
 
 
 def ledger_gid():
@@ -210,8 +219,10 @@ def ledger_gid():
 
 
 def ensure_year_ledger(year):
-    """year 결산 탭이 없으면 전년도 탭을 복제해 만든다.
-    이월금(기본 D33)은 전년도 잔액(기본 J33)을 숫자로 넣고, 월별 회비와 기록 블록은 비운다. 이름·회비대상여부는 유지."""
+    """year 결산 탭이 없으면 전년도 탭을 복제해 만든다. 이미 있으면 건드리지 않고 False.
+    이월금(기본 D33)은 전년도 잔액 칸(기본 J33)을 가리키는 수식이라, 전년도 탭을 나중에 고쳐도 따라간다.
+    월별 회비와 기록 블록은 비우고 이름·회비대상여부는 유지한다.
+    임시 이름으로 만들고 다 끝난 뒤에 이름을 바꾼다 (중간에 실패한 탭이 새해 탭으로 쓰이지 않게)."""
     with _ledger_lock:
         sh = _ledger_spreadsheet()
         title = f"{year}년 결산"
@@ -222,7 +233,11 @@ def ensure_year_ledger(year):
         balance = prev.acell(bal_cell, value_render_option="UNFORMATTED_VALUE").value
         if not isinstance(balance, (int, float)):
             raise ValueError(f"{year - 1}년 결산 {bal_cell}(잔액)을 숫자로 읽지 못했어요: {balance!r}")
-        new = prev.duplicate(new_sheet_name=title)
+        temp = f"{title} (만드는 중)"
+        for w in sh.worksheets():  # 지난번에 만들다 만 임시 탭은 지우고 처음부터 다시 만든다
+            if w.title == temp:
+                sh.del_worksheet(w)
+        new = prev.duplicate(new_sheet_name=temp)
         carry_cell = _ledger_value_cell(new, LEDGER_CARRY)
         new.batch_clear([f"D2:O{_ledger_member_end(new)}"])  # 명단 칸만 비운다 (이월금·잔액 글자는 그대로)
         requests = []
@@ -237,21 +252,22 @@ def ensure_year_ledger(year):
             new.spreadsheet.batch_update({"requests": requests})
         for kind, (label_col, _c1, _c2) in LEDGER_BLOCKS.items():
             _rewrite_total(new, kind, _ledger_total_row(new, label_col))
-        new.update(values=[[balance]], range_name=carry_cell, value_input_option="USER_ENTERED")
+        new.update(values=[[f"='{prev.title}'!{bal_cell}"]], range_name=carry_cell, value_input_option="USER_ENTERED")
+        new.update_title(title)
     return True
 
 
-def ledger_members():
-    ws = _ledger_ws()
+def ledger_members(year=None):
+    ws = _ledger_ws(year)
     return [n.strip() for n in ws.col_values(LEDGER_NAME_COL)[1:_ledger_member_end(ws)] if n.strip()]
 
 
-def ledger_add(kind, values):
+def ledger_add(kind, values, year=None):
     """블록 kind 의 '계' 행 위치에 한 줄을 넣는다. 블록 열만 아래로 밀므로 다른 표는 그대로이고,
     합계 수식은 구글 시트가 범위를 자동으로 늘린다."""
     label_col, c1, c2 = LEDGER_BLOCKS[kind]
     with _ledger_lock:
-        ws = _ledger_ws()
+        ws = _ledger_ws(year)
         col = ws.col_values(label_col)
         r = next((i for i, v in enumerate(col, start=1) if i > 1 and v.strip() == "계"), None)
         if r is None:
@@ -266,10 +282,15 @@ def ledger_add(kind, values):
     return r
 
 
-def ledger_pay_dues(name, month):
+def _month_label(month, year):
+    """안내 문구용: 올해면 '1월', 다른 해면 '2026년 12월'."""
+    return f"{month}월" if year in (None, _this_year()) else f"{year}년 {month}월"
+
+
+def ledger_pay_dues(name, month, year=None):
     """회비 대상(O)인 선수의 해당 월 칸에 회비를 넣는다. 이미 값이 있으면 건드리지 않는다."""
     with _ledger_lock:
-        ws = _ledger_ws()
+        ws = _ledger_ws(year)
         names = [n.strip() for n in ws.col_values(LEDGER_NAME_COL)]
         if name not in names[1:_ledger_member_end(ws)]:
             raise ValueError(f"결산 명단에 없는 이름이에요: {name}")
@@ -280,10 +301,10 @@ def ledger_pay_dues(name, month):
         col = LEDGER_MONTH_OFFSET + month
         cur = (ws.cell(row, col).value or "").strip()
         if cur:
-            return f"{name} {month}월 회비는 이미 입력되어 있어요 ({cur})."
+            return f"{name} {_month_label(month, year)} 회비는 이미 입력되어 있어요 ({cur})."
         ws.update(values=[[DUES_AMOUNT]], range_name=gspread.utils.rowcol_to_a1(row, col),
                   value_input_option="USER_ENTERED")
-    return f"✅ {name} {month}월 회비 {DUES_AMOUNT:,}원 납부 처리 (결산 시트 반영)"
+    return f"✅ {name} {_month_label(month, year)} 회비 {DUES_AMOUNT:,}원 납부 처리 (결산 시트 반영)"
 
 
 def _ledger_total_row(ws, label_col):
@@ -346,10 +367,10 @@ def export_range_png(sheet_id, gid, rng, out_png):
     return out_png
 
 
-def ledger_pay_all(month):
+def ledger_pay_all(month, year=None):
     """회비 대상(O) 전원 중 해당 월 칸이 비어 있는 사람만 회비를 넣는다. 이미 입력된 칸은 건드리지 않는다."""
     with _ledger_lock:
-        ws = _ledger_ws()
+        ws = _ledger_ws(year)
         names = ws.col_values(LEDGER_NAME_COL)
         last = max(i for i, v in enumerate(names, start=1) if i > 1 and v.strip())
         status = ws.col_values(LEDGER_DUES_COL)
@@ -366,8 +387,8 @@ def ledger_pay_all(month):
         if updates:
             ws.batch_update(updates, value_input_option="USER_ENTERED")
     if not paid:
-        return f"{month}월 회비는 이미 모두 입력되어 있어요."
-    return f"✅ {month}월 회비 완납 처리 {len(paid)}명 ({DUES_AMOUNT:,}원씩): {', '.join(paid)}"
+        return f"{_month_label(month, year)} 회비는 이미 모두 입력되어 있어요."
+    return f"✅ {_month_label(month, year)} 회비 완납 처리 {len(paid)}명 ({DUES_AMOUNT:,}원씩): {', '.join(paid)}"
 
 
 LEDGER_AMOUNT_COL = {"이자": 20, "지각": 24, "노쇼": 28, "지출": 32}  # T, X, AB, AF
@@ -426,10 +447,10 @@ def ledger_names_with_status(status):
             if names[r - 1].strip() and r - 1 < len(current) and current[r - 1].strip() == status]
 
 
-def ledger_unpaid(month):
+def ledger_unpaid(month, year=None):
     """회비 대상(O)이면서 해당 월 칸이 비어 있는 선수 이름 목록."""
     with _ledger_lock:
-        ws = _ledger_ws()
+        ws = _ledger_ws(year)
         names = ws.col_values(LEDGER_NAME_COL)
         last = max(i for i, v in enumerate(names, start=1) if i > 1 and v.strip())
         status = ws.col_values(LEDGER_DUES_COL)
@@ -445,13 +466,13 @@ def ledger_unpaid(month):
 
 
 def ledger_delete(kind, date_str, key, amount):
-    """날짜·이름(이자는 생략)·금액이 모두 맞는 기록 한 줄을 지우고 블록을 위로 당긴다.
+    """그 날짜의 연도 탭에서, 날짜·이름(이자는 생략)·금액이 모두 맞는 기록 한 줄을 지우고 블록을 위로 당긴다.
     같은 조건이 여러 개면 지우지 않고 오류로 행 번호를 알려 준다."""
     from datetime import date as _date
     label_col, c1, c2 = LEDGER_BLOCKS[kind]
     target = (_date.fromisoformat(date_str) - _date(1899, 12, 30)).days  # 시트 날짜 일련번호
     with _ledger_lock:
-        ws = _ledger_ws()
+        ws = _ledger_ws(int(date_str[:4]))
         r = _ledger_total_row(ws, label_col)
         if r <= 2:
             raise ValueError(f"{kind} 기록이 없어요.")
