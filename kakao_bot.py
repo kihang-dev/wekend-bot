@@ -85,6 +85,9 @@ HELP_TEXT = """📖 위켄봇 사용법
 
 🛠 투표 관리
 • 투표 [YYMMDD] [장소] (설명) — 새 투표
+• 경기장 [날짜] [장소] … — 미리 정하면 투표에 자동 반영
+   예) 경기장 1월 달월 / 경기장 1/2 1/9 달월 1/16 조남
+• 경기장 — 조회 / 경기장삭제 (날짜) — 생략 = 전체
 • 참석·불참 [이름1] (이름2) … — 대신 바꾸기
 • 교체 [불참할 이름] [참석할 이름]
 • 장소 [장소] / 날짜 [YYMMDD] / 시간 (시작 시각)
@@ -488,6 +491,141 @@ def remember_place(place: str, now: datetime | None = None) -> None:
 def last_place() -> str:
     """정기 투표에 쓸 기본 장소: 가장 최근에 정한 장소, 없으면 WEEKLY_POLL 기본값."""
     return (_load(SCHEDULE_FILE).get("last_place") or {}).get("place") or WEEKLY_POLL["place"]
+
+
+# ---- 경기장 미리 정하기 (날짜별, schedule.json 의 venues 에 {'270102': '달월'} 로 저장) ----
+VENUE_USAGE = ("사용법: 경기장 [날짜] [장소] …\n"
+               "예) 경기장 1/2 달월 1/9 조남\n"
+               "예) 경기장 1/2 1/9 달월 — 여러 날짜에 같은 장소\n"
+               "예) 경기장 1월 달월 1/16 조남 — 한 달 전체 + 그날만 다르게\n"
+               "경기장 — 조회 / 경기장삭제 (날짜) — 생략 = 전체")
+
+
+def load_venues(now: datetime | None = None) -> dict:
+    """오늘 이후 날짜에 정해 둔 경기장 {YYMMDD: 장소} (날짜순)."""
+    today = (now or now_kst()).strftime("%y%m%d")
+    return {d: v for d, v in sorted((_load(SCHEDULE_FILE).get("venues") or {}).items()) if d >= today}
+
+
+def _save_venues(venues: dict) -> None:
+    marks = _load(SCHEDULE_FILE)
+    marks["venues"] = dict(sorted(venues.items()))
+    _save(SCHEDULE_FILE, marks)
+
+
+def _match_days(year: int, month: int, now: datetime) -> list[str]:
+    """그 달의 정기 경기 날짜(정기 투표 요일, 오늘 이후) 목록."""
+    d = datetime(year, month, 1, tzinfo=KST)
+    out = []
+    while d.month == month:
+        if d.weekday() == weekly_schedule()["weekday"] and d.date() >= now.date():
+            out.append(d.strftime("%y%m%d"))
+        d += timedelta(days=1)
+    return out
+
+
+def _venue_dates(tok: str, now: datetime) -> tuple[list[str], bool] | None:
+    """날짜 글자 → ([YYMMDD, ...], 한 달 전체인지). 날짜가 아니면 None. 연도를 빼면 다가오는 날짜로 본다."""
+    tok = re.sub(r"\([월화수목금토일]\)$", "", tok)
+    m = re.fullmatch(r"(\d{1,2})월|(이번달|다음달)", tok)
+    if m:
+        month = int(m.group(1)) if m.group(1) else (now.month if m.group(2) == "이번달" else now.month % 12 + 1)
+        if not 1 <= month <= 12:
+            raise PollError(f"월은 1~12월로 입력해 주세요: {tok}")
+        days = _match_days(now.year + (month < now.month), month, now)
+        if not days:
+            raise PollError(f"{month}월에 남은 정기 경기 날짜가 없어요.")
+        return days, True
+    m = re.fullmatch(r"(\d{1,2})[/.](\d{1,2})", tok)
+    try:
+        if m:
+            d = datetime(now.year, int(m.group(1)), int(m.group(2)), tzinfo=KST)
+            if d.date() < now.date():
+                d = d.replace(year=now.year + 1)
+        elif re.fullmatch(r"\d{6}", tok):
+            d = datetime.strptime(tok, "%y%m%d").replace(tzinfo=KST)
+        elif re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", tok):
+            d = datetime.strptime(tok, "%Y-%m-%d").replace(tzinfo=KST)
+        else:
+            return None
+    except ValueError:
+        raise PollError(f"날짜가 올바르지 않아요: {tok}")
+    if d.date() < now.date() or d - now > timedelta(days=183):  # 지난 날짜를 쓰면 내년으로 넘어가므로 함께 막는다
+        raise PollError(f"지난 날짜이거나 너무 먼 날짜예요: {tok}\n오늘부터 6개월 안의 날짜로 입력해 주세요.")
+    return [d.strftime("%y%m%d")], False
+
+
+def _venue_tokens(args: list[str]) -> list[str]:
+    """'1월 2일' → '1/2', '1/2,1/9' → 두 개로 나눈다."""
+    text = re.sub(r"(\d{1,2})월\s*(\d{1,2})일", r"\1/\2", " ".join(args))
+    return [t for t in re.split(r"[\s,]+", text) if t]
+
+
+def parse_venue_args(args: list[str], now: datetime) -> dict:
+    """['1월', '달월', '1/16', '조남'] → {'270102': '달월', ..., '270116': '조남'}.
+    날짜(여러 개 가능) 뒤에 오는 글자가 그 날짜들의 장소다. 날짜를 콕 집어 쓴 것이 한 달 전체보다 우선한다."""
+    groups, dates, words = [], [], []
+
+    def close():
+        if not dates or not words:
+            raise PollError(f"날짜와 장소를 짝지어 써 주세요. 아무것도 바꾸지 않았어요.\n{VENUE_USAGE}")
+        groups.append((list(dates), " ".join(words).strip("\"'")))
+
+    for tok in _venue_tokens(args):
+        found = _venue_dates(tok, now)
+        if found is None:
+            words.append(tok)
+            continue
+        if words:  # 앞 묶음(날짜 → 장소)이 끝났다
+            close()
+            dates, words = [], []
+        dates.append(found)
+    close()
+    whole, exact = {}, {}
+    for found, place in groups:
+        for days, is_month in found:
+            for d in days:
+                target = whole if is_month else exact
+                if target.get(d, place) != place:
+                    raise PollError(f"{fmt_venue_day(d)}에 장소가 두 개예요: {target[d]}, {place}\n아무것도 바꾸지 않았어요.")
+                target[d] = place
+    return dict(sorted({**whole, **exact}.items()))
+
+
+def fmt_venue_day(d: str) -> str:
+    day = parse_date(d)
+    return f"{day.month}/{day.day}({'월화수목금토일'[day.weekday()]})"
+
+
+def venue_list_text(now: datetime) -> str:
+    """정해 둔 경기장과, 같은 달에 아직 정하지 않은 정기 경기 날짜."""
+    venues = load_venues(now)
+    if not venues:
+        return f"🏟 미리 정해 둔 경기장이 없어요.\n정하지 않으면 정기 투표에 최근 장소({last_place()})를 써요.\n\n{VENUE_USAGE}"
+    lines = ["🏟 미리 정해 둔 경기장"] + [f"• {fmt_venue_day(d)} {v}" for d, v in venues.items()]
+    months = dict.fromkeys(d[:4] for d in venues)
+    left = [d for ym in months for d in _match_days(2000 + int(ym[:2]), int(ym[2:]), now) if d not in venues]
+    if left:
+        lines.append(f"\n아직 안 정한 날: {', '.join(map(fmt_venue_day, left))}\n(정하지 않으면 최근 장소를 써요)")
+    return "\n".join(lines)
+
+
+def apply_venues_to_polls(venues: dict, now: datetime) -> list[str]:
+    """이미 만들어진 투표 중 날짜가 같은 투표의 장소를 바꾼다. 안내 문구 목록을 돌려준다."""
+    notes = []
+    for room, lst in load_polls().items():
+        for p in lst or []:
+            new = venues.get(p.get("date"))
+            old = p.get("place")
+            if not new or new == old:
+                continue
+            poll = update_poll(room, place=new, no=p["no"])
+            note = f"📍 '{poll['title']}' 투표 장소도 {old} → {new}(으)로 바꿨어요."
+            if is_closed(poll, now) and "조남" in (old, new) and poll["attend"]:  # 조남만 7:7 이라 팀이 달라진다
+                start_squad(poll, "auto")
+                note += "\n⚽ 경기 방식이 달라져서 팀을 다시 짜는 중이에요."
+            notes.append(note)
+    return notes
 
 
 def create_poll(room: str, date_str: str, place: str, creator: str,
@@ -2515,7 +2653,8 @@ def make_team(room: str, no: int | None = None, game_mode: str = "auto") -> str:
 def _poll_summary_base(p: dict) -> str:
     att, absn = list(p["attend"].values()), list(p["absent"].values())
     return "\n".join([
-        f"🗳 {p['title']}" + (f"\n📝 {p['desc']}" if p.get("desc") else ""),
+        f"🗳 {p['title']}" + (f"\n📝 {p['desc']}" if p.get("desc") else "")
+        + (f"\n📍 장소: {p['place']}" if p.get("place") else ""),
         f"마감: {fmt_deadline(p['closed_at'] if p.get('closed_at') else p['deadline'])}"
         + (" (마감됨)" if p.get("closed_at") else ""),
         f"\n참석 {len(att)}명: {', '.join(att) if att else '-'}",
@@ -2523,7 +2662,7 @@ def _poll_summary_base(p: dict) -> str:
     ])
 
 
-COMMANDS = {"도움말", "이름", "투표", "참석", "불참", "멤버", "스쿼드", "명단", "포지션", "등급", "신규", "장소", "날짜", "투표종료", "투표완료", "투표조회", "투표삭제", "용병", "팀짜기", "팀다시짜기", "시간", "연결", "선출", "같은팀", "다른팀", "팀삭제", "교체", "방키", "미응답", "휴면", "취준", "학생", "이력", "정기", "명단삭제", "등급시트", "회비", "지각", "노쇼", "이자", "지출", "회비시트", "지각시트", "노쇼시트", "이자시트", "지출시트", "지각삭제", "노쇼삭제", "이자삭제", "지출삭제", "결산시트", "마감", "멘션확인", "팀조회", "색변경", "휴식", "휴식삭제", "점수"}
+COMMANDS = {"도움말", "이름", "투표", "참석", "불참", "멤버", "스쿼드", "명단", "포지션", "등급", "신규", "장소", "날짜", "투표종료", "투표완료", "투표조회", "투표삭제", "용병", "팀짜기", "팀다시짜기", "시간", "연결", "선출", "같은팀", "다른팀", "팀삭제", "교체", "방키", "미응답", "휴면", "취준", "학생", "이력", "정기", "명단삭제", "등급시트", "회비", "지각", "노쇼", "이자", "지출", "회비시트", "지각시트", "노쇼시트", "이자시트", "지출시트", "지각삭제", "노쇼삭제", "이자삭제", "지출삭제", "결산시트", "마감", "멘션확인", "팀조회", "색변경", "휴식", "휴식삭제", "점수", "경기장", "경기장삭제"}
 ALIASES = {"투표완료": "투표종료"}  # 마감 전에 투표를 끝내는 말 두 가지 모두 같은 명령
 
 
@@ -2967,6 +3106,10 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
             tokens = shlex.split(" ".join(args))
         except ValueError:
             tokens = args
+        if len(tokens) == 1:  # 장소를 빼면 미리 정한 경기장을 쓴다
+            planned = load_venues(now).get(tokens[0])
+            if planned:
+                tokens = [tokens[0], planned]
         if len(tokens) < 2:
             return ("사용법: 투표 날짜 장소 [설명]\n예) 투표 261017 달월\n예) 투표 261017 달월 1차 회식\n"
                     "예) 투표 261017 \"강남역 2번출구\" 회식"), []
@@ -3413,6 +3556,42 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
         _save(SCHEDULE_FILE, marks)
         return f"정기 투표 시각을 매주 {day}요일 {h:02d}:{m:02d}으로 바꿨어요.", []
 
+    if cmd in ("경기장", "경기장삭제"):  # 경기장 1월 달월 1/16 조남 → 날짜별로 미리 정하고, 정기 투표가 열릴 때 자동 반영
+        at = now or now_kst()
+        if cmd == "경기장" and args[:1] == ["삭제"]:
+            cmd, args = "경기장삭제", args[1:]
+        if cmd == "경기장" and not args:
+            return venue_list_text(at), []
+        venues = load_venues(at)
+        if cmd == "경기장삭제":
+            targets = list(venues)
+            if args:
+                targets = []
+                for tok in _venue_tokens(args):
+                    found = _venue_dates(tok, at)
+                    if found is None:
+                        return f"날짜를 알 수 없어요: {tok}\n예) 경기장삭제 1/2 / 경기장삭제 1월 / 경기장삭제 (전체)", []
+                    targets += found[0]
+            gone = [d for d in venues if d in targets]
+            if not gone:
+                return "지울 경기장이 없어요.", []
+            _save_venues({d: v for d, v in venues.items() if d not in gone})
+            return ("🗑️ 경기장을 지웠어요: " + ", ".join(f"{fmt_venue_day(d)} {venues[d]}" for d in gone)
+                    + "\n이미 만들어진 투표의 장소는 그대로예요."), []
+        plan = parse_venue_args(args, at)
+        _save_venues({**venues, **plan})
+        lines = ["🏟 경기장을 저장했어요."]
+        lines += [f"• {fmt_venue_day(d)} {v}" + (f" (전에는 {venues[d]})" if venues.get(d, v) != v else "")
+                  for d, v in plan.items()]
+        notes = apply_venues_to_polls(plan, at)
+        if len(notes) < len(plan):  # 아직 투표가 없는 날짜가 있다
+            notes.append(("나머지는 " if notes else "") + "투표가 열릴 때 자동으로 들어가요.")
+        lines.append("\n" + "\n".join(notes))
+        unknown = [v for v in dict.fromkeys(plan.values()) if v not in PLACE_INFO]
+        if unknown:
+            lines.append(f"ℹ️ 주소가 등록되지 않은 장소예요: {', '.join(unknown)} (등록된 장소: {', '.join(PLACE_INFO)})")
+        return "\n".join(lines), []
+
     if cmd == "이력":  # 이력 → 진행중(또는 최근) 투표의 변경 이력 / 이력 2 → 2번 투표
         poll = get_poll_no(room, _parse_no(args[0])) if args else get_poll(room)
         hist = poll.get("history") or []
@@ -3717,11 +3896,13 @@ def _make_weekly_poll(now: datetime) -> dict | None:
         _save(SCHEDULE_FILE, marks)
         raise WeeklySkipped()
     try:
-        poll = create_poll(cfg["room"], poll_date, last_place(), "auto", now, desc=cfg["desc"])
+        place = load_venues(now).get(poll_date) or last_place()  # 미리 정한 경기장 → 없으면 최근 장소
+        poll = create_poll(cfg["room"], poll_date, place, "auto", now, desc=cfg["desc"])
     except PollError:  # 다른 방에 진행중인 투표가 있으면 이번 주는 건너뛴다
         marks["weekly"] = today
         _save(SCHEDULE_FILE, marks)
         raise WeeklySkipped()
+    marks = _load(SCHEDULE_FILE)  # create_poll 이 최근 장소를 저장했으므로 다시 읽는다
     marks["weekly"] = today
     _save(SCHEDULE_FILE, marks)
     print(f"정기 투표 생성: {poll['title']} #{poll['no']}")
@@ -3752,6 +3933,7 @@ async def send_weekly_notice(token: str, poll: dict) -> None:
     """정기 투표가 열렸다는 안내와 참석/불참 버튼을 보낸다."""
     text = (f"🗳 다음 주 정기풋살 투표가 열렸어요!\n"
             f"⚽ {poll['title']} ⚽\n"
+            f"📍 장소: {poll['place']}\n"
             f"참석 여부 부탁드려요.\n\n"
             f"⏳ 마감: {fmt_deadline(poll['deadline'])}")
     await send_room_message(token, WEEKLY_POLL["room"], text, {}, vote_buttons(poll))
