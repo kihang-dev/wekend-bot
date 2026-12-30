@@ -117,6 +117,8 @@ HELP_TEXT = """📖 위켄봇 사용법
 • 신규 [이름] [등급6개] [포지션1/포지션2]
    예) 신규 홍길동 BBCCBA ST/CB
 • 포지션 [이름] (포지션1/포지션2)
+• 포지션 [이름] (포지션1/포지션2) 고정 — 1순위 자리에서만
+• 포지션 [이름] 고정해제
 • 선출 [이름] (해제) / 선출 — 목록
 
 📊 등급
@@ -1170,7 +1172,8 @@ def _load_squad_module(filename: str):
 def roster_text() -> str:
     """전체 명단: 이름 · 등급 · 선호 포지션. 등급은 능력치 합산(grades.py) 기준, 높은 순. 조회 전에 레포를 최신으로 받는다."""
     pull_squad()
-    positions = _load_squad_module("positions.py").PLAYER_POSITIONS
+    pos_mod = _load_squad_module("positions.py")
+    positions, pinned = pos_mod.PLAYER_POSITIONS, getattr(pos_mod, "PINNED_POSITIONS", {})
     grades_mod = _load_squad_module("grades.py")
     abilities = grades_mod.PLAYER_ABILITIES
     max_score = len(grades_mod.ABILITY_KEYS) * 4  # 항목 수 × A(4점)
@@ -1186,9 +1189,11 @@ def roster_text() -> str:
     lines = []
     for i, n in enumerate(names, 1):
         pos = positions.get(n)
-        pos_text = " / ".join(pos) if pos else "-"
+        pos_text = " / ".join(x for x in pos[:2] if x) if pos else "-"
+        if n in pinned:
+            pos_text += " 🔒"
         lines.append(f"{i}. {n} · {pos_text}")
-    return f"👥 전체 명단 ({len(names)}명)\n(이름 · 포지션 1순위/2순위)\n" + "\n".join(lines)
+    return f"👥 전체 명단 ({len(names)}명)\n(이름 · 포지션 1순위/2순위{' · 🔒 고정' if pinned else ''})\n" + "\n".join(lines)
 
 
 POSITION_CODES = {"ST", "CM", "RB", "LB", "CB"}
@@ -1212,11 +1217,43 @@ def parse_position_args(args: list[str]):
     return name, first, second
 
 
-def update_positions_json(path: Path, name: str, first: str, second: str) -> None:
-    """positions.json 에서 선수 포지션을 바꾸거나(없으면 추가) 저장한다. 다른 선수 데이터는 그대로 둔다."""
+PIN_MARK = "고정"  # positions.json 의 세 번째 값. weekenders-futsal positions.py 의 PIN_MARKS 와 같아야 함
+
+
+def split_pin(args: list[str]) -> tuple[list[str], bool | None]:
+    """맨 뒤의 '고정'·'고정해제'(고정 해제)를 떼어 낸다. (나머지, True=고정 / False=해제 / None=안 씀)"""
+    if args[-2:] == ["고정", "해제"]:
+        return args[:-2], False
+    if args and args[-1] in ("고정", "고정해제"):
+        return args[:-1], args[-1] == "고정"
+    return args, None
+
+
+def read_position(pos: list) -> tuple[str, str | None, bool]:
+    """positions.json 의 값 → (1순위, 2순위 또는 None, 고정 여부). 하나만 적혀 있어도 고정이다."""
+    second = pos[1] if len(pos) > 1 else None
+    pinned = second is None or (len(pos) > 2 and str(pos[2]).strip().lower() in (PIN_MARK, "fixed", "pin"))
+    return pos[0], second, pinned
+
+
+def update_positions_json(path: Path, name: str, first: str | None, second: str | None,
+                          pin: bool | None = None) -> tuple[str, str | None, bool]:
+    """positions.json 에서 선수 포지션을 바꾸거나(없으면 추가) 저장한다. 다른 선수 데이터는 그대로 둔다.
+    포지션이 None 이면 고정 여부만, pin 이 None 이면 포지션만 바꾼다. 저장된 (1순위, 2순위, 고정 여부)를 돌려준다."""
     data = json.loads(path.read_text(encoding="utf-8"))
-    data[name] = [first, second]
+    old = read_position(data[name]) if name in data else None
+    if first is None:
+        if not old:
+            raise PollError(f"{name} 은(는) 포지션 등록이 없어요. 예) 포지션 {name} RB/CB 고정")
+        first, second = old[:2]
+    if pin is None:
+        pin = bool(old and old[2])
+    if second is None and not pin:  # 하나만 적힌 값은 그 자체로 고정이라, 풀려면 2순위가 있어야 한다
+        raise PollError(f"{name} 은(는) 2순위가 없어요. 2순위와 함께 써 주세요. "
+                        f"예) 포지션 {name} {first}/{'CM' if first == 'ST' else 'ST'} 고정해제")
+    data[name] = [first] if second is None else [first, second] + ([PIN_MARK] if pin else [])
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return first, second, pin
 
 
 def position_text(name: str) -> str:
@@ -1225,31 +1262,41 @@ def position_text(name: str) -> str:
     data = json.loads((SQUAD_REPO / "positions.json").read_text(encoding="utf-8"))
     if name not in data:
         return f"❓ {name} 은(는) 포지션 등록이 없어요. 등록: 포지션 {name} ST/CB"
-    first, second = data[name]
-    return f"📍 {name} 선호 포지션: {first} / {second}"
+    first, second, pinned = read_position(data[name])
+    text = f"📍 {name} 선호 포지션: {first}" + (f" / {second}" if second else "")
+    return text + (f"\n🔒 {first} 고정" if pinned else "")
 
 
-def set_player_position(name: str, first: str, second: str) -> str:
-    """선호 포지션을 positions.json 에 저장하고 GitHub 에 커밋·푸시한다. 없던 선수는 새로 추가한다."""
+def set_player_position(name: str, first: str | None, second: str | None, pin: bool | None = None) -> str:
+    """선호 포지션·고정 여부를 positions.json 에 저장하고 GitHub 에 커밋·푸시한다. 없던 선수는 새로 추가한다."""
     import subprocess
     path = SQUAD_REPO / "positions.json"
     if not path.exists():
         raise PollError(f"포지션 파일을 찾을 수 없어요: {path}", 500)
     with SQUAD_LOCK:
         pull_squad()
-        update_positions_json(path, name, first, second)
+        # 고정을 모르는 스쿼드 코드에 고정 값을 쓰면 팀 짜기가 멈춘다
+        if pin and not hasattr(_load_squad_module("positions.py"), "PINNED_POSITIONS"):
+            raise PollError("스쿼드 코드가 포지션 고정을 아직 지원하지 않아요")
+        first, second, pinned = update_positions_json(path, name, first, second, pin)
+        label = f"{first}/{second}" if second else first
 
         def run(*args):
             return subprocess.run(["git", *args], cwd=SQUAD_REPO, capture_output=True, text=True, timeout=60)
 
         run("add", "positions.json")
-        r = run("commit", "-m", f"선호 포지션 변경: {name} {first}/{second}")
+        r = run("commit", "-m", f"선호 포지션 변경: {name} {label}{' 고정' if pinned else ''}")
         if r.returncode != 0 and "nothing to commit" not in (r.stdout + r.stderr):
             raise PollError(f"커밋 실패: {(r.stderr or r.stdout).strip()[:200]}", 500)
         r = run("push", "origin", "HEAD")
         if r.returncode != 0:
             raise PollError(f"GitHub 푸시 실패: {(r.stderr or r.stdout).strip()[:200]}", 500)
-    return f"✅ {name} 선호 포지션을 {first}/{second}(으)로 바꾸고 GitHub에 올렸어요."
+    msg = f"✅ {name} 선호 포지션을 {label}(으)로 저장하고 GitHub에 올렸어요."
+    if pinned:
+        msg += f"\n🔒 {first} 고정 (풀기: 포지션 {name} 고정해제)"
+    elif pin is False:
+        msg += "\n🔓 고정 해제"
+    return msg
 
 
 ABILITY_KEYS = ["패스", "리턴", "수비", "드리블", "볼소유", "골결정력"]  # weekenders-futsal grades.py 와 같아야 함
@@ -3172,15 +3219,19 @@ def _dispatch(cmd: str, args: list[str], user_key: str, room: str, now: datetime
     if cmd == "포지션":  # 포지션 김기항 ST/CB (ST CB, STCB, ST·CB, stcb 등 모두 가능)
         usage = ("사용법: 포지션 이름 1순위/2순위\n"
                  "예) 포지션 김기항 ST/CB\n"
-                 "(띄어쓰기·구분자 없이 STCB 도 가능 / 포지션: ST, CM, RB, LB, CB)")
+                 "(띄어쓰기·구분자 없이 STCB 도 가능 / 포지션: ST, CM, RB, LB, CB)\n"
+                 "고정: 포지션 김기항 ST/CB 고정 (1순위 자리에서만) / 포지션 김기항 고정해제")
+        args, pin = split_pin(args)
         parsed = parse_position_args(args)
         if not parsed:
             name = " ".join(args).strip()  # 이름만 쓰면 조회 (예: 포지션 김기항)
             if args and not any(re.search(r"[A-Za-z]", a) for a in args) and _valid_grade_name(name):
+                if pin is not None:  # 포지션 김기항 고정 / 고정해제 → 포지션은 그대로
+                    return set_player_position(name, None, None, pin), []
                 return position_text(name), []
             return usage, []
         name, first, second = parsed
-        return set_player_position(name, first, second), []
+        return set_player_position(name, first, second, pin), []
 
     if cmd == "신규":  # 신규 김기항 BBCCBA ST/CB → 신규 선수를 등급·포지션과 함께 등록
         parsed = parse_new_player_args(args)
